@@ -24,12 +24,14 @@ const SEARCH_DIRS_PER_FRAME = 50
 const DEFAULT_PREVIEW_WIDTH = 360
 
 enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH}
+enum ViewId {LIST, PREVIEW, HIDDEN}
 
 signal current_dir_changed(dir:String)
 
 var current_dir:= ""
 var selected_paths:= PackedStringArray()
 
+var toolbar:HBoxContainer
 var back_button:Button
 var forward_button:Button
 var up_button:Button
@@ -37,8 +39,7 @@ var path_bar:PathBar
 var path_edit:LineEdit
 var search_label:Label
 var edit_path_button:Button
-var view_button:Button
-var preview_button:Button
+var view_menu_button:Button
 var search_bar:SearchBar
 var split:HSplitContainer
 var file_list:FileList
@@ -57,6 +58,7 @@ var _preview_timer:Timer
 var _pending_preview:= ""
 var _preview_width:= DEFAULT_PREVIEW_WIDTH
 var _context_menu:PopupMenu
+var _view_menu:PopupMenu
 var _context_paths:= PackedStringArray()
 
 
@@ -316,9 +318,7 @@ func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
 		_context_menu.add_icon_item(Icons.get_icon(&"Reload"), "Refresh", MenuId.REFRESH)
 	elif file_list.is_searching() and not first.ends_with("/"):
 		_context_menu.add_icon_item(Icons.get_icon(&"Folder"), "Go to Folder", MenuId.OPEN_FOLDER)
-	_context_menu.reset_size()
-	_context_menu.position = Vector2i(get_screen_position() + get_local_mouse_position())
-	_context_menu.popup()
+	_popup_at(_context_menu, get_screen_transform() * get_local_mouse_position())
 
 func _on_context_menu_id(id:int) -> void:
 	var paths = _context_paths
@@ -353,14 +353,21 @@ static func _reveal_label() -> String:
 
 func set_display_as_list(as_list:bool) -> void:
 	file_list.set_display_as_list(as_list)
-	view_button.icon = Icons.get_icon(&"FileThumbnail" if as_list else &"FileList")
-	view_button.tooltip_text = "Show as grid." if as_list else "Show as list."
+
+## Dotfiles in the listing and in searches.
+func set_show_hidden(shown:bool) -> void:
+	if shown == file_list.show_hidden:
+		return
+	file_list.show_hidden = shown
+	_search_cache.clear()
+	file_list.refresh() # re-lists, keeping the selection
+	if search_bar.is_active():
+		_on_query_changed()
 
 func set_preview_visible(shown:bool) -> void:
 	if not shown and preview_panel.visible:
 		_preview_width = int(preview_panel.size.x)
 	preview_panel.visible = shown
-	preview_button.set_pressed_no_signal(shown)
 	if shown:
 		preview_panel.active_preview_path = ""
 		_queue_preview(selected_paths[0] if not selected_paths.is_empty() else current_dir)
@@ -374,6 +381,9 @@ func get_state() -> Dictionary:
 		"preview_visible": preview_panel.visible,
 		"preview_width": int(preview_panel.size.x) if preview_panel.visible else _preview_width,
 		"search_recursive": search_bar.recursive,
+		"show_hidden": file_list.show_hidden,
+		"audio_autoplay": preview_panel.audio_autoplay,
+		"audio_loop": preview_panel.audio_loop,
 	}
 
 func set_state(state:Dictionary) -> void:
@@ -381,6 +391,43 @@ func set_state(state:Dictionary) -> void:
 	_preview_width = int(state.get("preview_width", DEFAULT_PREVIEW_WIDTH))
 	search_bar.recursive = bool(state.get("search_recursive", true))
 	set_preview_visible(bool(state.get("preview_visible", true)))
+	set_show_hidden(bool(state.get("show_hidden", false)))
+	preview_panel.audio_autoplay = bool(state.get("audio_autoplay", false))
+	preview_panel.audio_loop = bool(state.get("audio_loop", false))
+
+func _on_view_menu_pressed() -> void:
+	_view_menu.clear()
+	_view_menu.add_check_item("List View", ViewId.LIST)
+	_view_menu.set_item_checked(_view_menu.item_count - 1, file_list.display_as_list)
+	_view_menu.add_check_item("Show Preview", ViewId.PREVIEW)
+	_view_menu.set_item_checked(_view_menu.item_count - 1, preview_panel.visible)
+	_view_menu.add_check_item("Show Hidden Files", ViewId.HIDDEN)
+	_view_menu.set_item_checked(_view_menu.item_count - 1, file_list.show_hidden)
+	_view_menu.set_item_shortcut(_view_menu.item_count - 1, _hidden_files_shortcut(), true)
+	var button_rect = view_menu_button.get_screen_transform() * Rect2(Vector2.ZERO, view_menu_button.size)
+	_popup_at(_view_menu, Vector2(button_rect.end.x - _view_menu.get_contents_minimum_size().x * get_window().content_scale_factor, button_rect.end.y))
+
+func _on_view_menu_id(id:int) -> void:
+	match id:
+		ViewId.LIST: set_display_as_list(not file_list.display_as_list)
+		ViewId.PREVIEW: set_preview_visible(not preview_panel.visible)
+		ViewId.HIDDEN: set_show_hidden(not file_list.show_hidden)
+
+static func _hidden_files_shortcut() -> Shortcut:
+	var key = InputEventKey.new()
+	key.keycode = KEY_PERIOD
+	key.shift_pressed = true
+	key.command_or_control_autoremap = true
+	var shortcut = Shortcut.new()
+	shortcut.events = [key]
+	return shortcut
+
+## Popups are their own windows (subwindows aren't embedded), so they take the window's UI scale.
+func _popup_at(menu:PopupMenu, screen_position:Vector2) -> void:
+	menu.content_scale_factor = get_window().content_scale_factor
+	menu.reset_size()
+	menu.position = Vector2i(screen_position)
+	menu.popup()
 
 # The preview is the fixed child after the expanding list, so its width is -offset.
 func _apply_preview_width() -> void:
@@ -400,6 +447,8 @@ func _shortcut_input(event:InputEvent) -> void:
 	var handled = true
 	if cmd and key.keycode == KEY_F:
 		search_bar.focus()
+	elif cmd and key.shift_pressed and key.keycode == KEY_PERIOD:
+		set_show_hidden(not file_list.show_hidden)
 	elif cmd and key.keycode == KEY_L:
 		_edit_path(true)
 	elif (key.alt_pressed and key.keycode == KEY_LEFT) or (cmd and key.keycode == KEY_BRACKETLEFT):
@@ -425,6 +474,15 @@ func _edit_path(editing:bool) -> void:
 		path_edit.grab_focus()
 		path_edit.select_all()
 
+# The breadcrumb buttons are taller than the path LineEdit and the search label; keep the row at
+# their height so it doesn't jump when they swap in.
+func _hold_toolbar_height() -> void:
+	if not path_bar.visible or path_bar.get_section_count() == 0:
+		return
+	var height = path_bar.get_combined_minimum_size().y
+	if height > toolbar.custom_minimum_size.y:
+		toolbar.custom_minimum_size.y = height
+
 func _on_path_submitted(text:String) -> void:
 	if navigate_to(text):
 		_edit_path(false)
@@ -436,7 +494,7 @@ func _on_path_submitted(text:String) -> void:
 func _build() -> void:
 	var ui_scale = UEngine.get_ui_scale()
 
-	var toolbar = HBoxContainer.new()
+	toolbar = HBoxContainer.new()
 	add_child(toolbar)
 	back_button = _flat_button(&"Back", history_back, "Back")
 	toolbar.add_child(back_button)
@@ -451,6 +509,7 @@ func _build() -> void:
 	path_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	toolbar.add_child(path_bar)
 	path_bar.section_pressed.connect(func(idx): navigate_to(path_bar.get_section_metadata(idx)))
+	path_bar.resized.connect(_hold_toolbar_height)
 
 	path_edit = LineEdit.new()
 	path_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -472,13 +531,8 @@ func _build() -> void:
 
 	edit_path_button = _flat_button(&"Edit", _edit_path.bind(true), "Type a path (Ctrl/Cmd+L).")
 	toolbar.add_child(edit_path_button)
-	view_button = _flat_button(&"FileList", func(): set_display_as_list(not file_list.display_as_list), "Show as list.")
-	toolbar.add_child(view_button)
-	preview_button = _flat_button(&"Info", Callable(), "Toggle the preview panel.")
-	preview_button.toggle_mode = true
-	preview_button.button_pressed = true
-	preview_button.toggled.connect(set_preview_visible)
-	toolbar.add_child(preview_button)
+	view_menu_button = _flat_button(&"TripleBar", _on_view_menu_pressed, "View options")
+	toolbar.add_child(view_menu_button)
 
 	search_bar = SearchBar.new()
 	add_child(search_bar)
@@ -515,6 +569,10 @@ func _build() -> void:
 	_context_menu = PopupMenu.new()
 	add_child(_context_menu)
 	_context_menu.id_pressed.connect(_on_context_menu_id)
+
+	_view_menu = PopupMenu.new()
+	add_child(_view_menu)
+	_view_menu.id_pressed.connect(_on_view_menu_id)
 
 static func _flat_button(icon_name:StringName, callable:Callable, tooltip:String) -> Button:
 	var button = Button.new()

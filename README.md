@@ -18,15 +18,18 @@ browser.navigate_to("~/assets") # a folder, or a file to select and preview
 ```
 
 `get_state()` / `set_state()` cover the view options (grid or list, preview visibility and width,
-search scope) for the host to persist. Opening a file uses `OS.shell_open`.
+hidden files, search scope, audio autoplay and loop) for the host to persist. Opening a file uses
+`OS.shell_open`.
 
 ## Parts
 
-- `Browser`: the toolbar (back/forward/up, breadcrumbs, typed path), the search bar, and the
-  file list and preview in a split. Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path,
+- `Browser`: the toolbar (back/forward/up, breadcrumbs, typed path, and a ☰ view menu with List
+  View, Show Preview and Show Hidden Files), the search bar, and the file list and preview in a
+  split. Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path, Ctrl/Cmd+Shift+. hidden files,
   Alt+Left/Right or Cmd+[ / ] history, Cmd+Up up a level, Backspace up a level from the list.
 - `FileList`: an `ItemList` of one folder or of search results, grid or list.
-- `PreviewPanel`: the preview and its details footer.
+- `PreviewPanel`: the preview and its details footer. Audio previews have Autoplay (play on
+  selection) and Loop toggles, also reachable as `audio_autoplay` / `audio_loop`.
 - `SearchBar`: filter words (each a subsequence of the file name), `e:png,jpg` for extensions,
   a type menu, and a subfolders/this-folder toggle.
 - `ThumbnailCache`: image thumbnails decoded on worker threads.

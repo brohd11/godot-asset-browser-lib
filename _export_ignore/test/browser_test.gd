@@ -82,6 +82,23 @@ static func _test_preview_panel() -> void:
 	_check("text preview loads the file", panel._text_preview.is_inside_tree() and panel._text_preview.text == "two")
 	panel.preview_file(_root + "tone.wav")
 	_check("audio preview", panel._audio_preview.is_inside_tree())
+	_check("audio waits without autoplay", not panel._audio_preview._player.playing)
+	panel.preview_file(_root + "file2.txt")
+	panel.audio_autoplay = true
+	panel.preview_file(_root + "tone.wav")
+	_check("autoplay plays on selection", panel._audio_preview._player.playing)
+	_check("autoplay toggle shows on", panel._audio_preview._autoplay_button.button_pressed)
+	panel.audio_loop = true
+	panel._audio_preview._player.stop()
+	panel._audio_preview._on_finished()
+	_check("loop replays at the end", panel._audio_preview._player.playing)
+	panel.audio_loop = false
+	panel._audio_preview._player.stop()
+	panel._audio_preview._on_finished()
+	_check("without loop the end stops", not panel._audio_preview._player.playing)
+	panel.audio_autoplay = false
+	# The AudioServer frees stopped playbacks a little later; quitting first reports them leaked.
+	await tree.create_timer(0.3).timeout
 	panel.preview_file(_root + "box.glb")
 	await tree.process_frame
 	_check("glb instances in the 3D viewer", panel._scene_preview.is_inside_tree() and not panel._scene_preview.node_3d_viewer.mesh_manager.get_loaded_paths().is_empty())
@@ -107,6 +124,12 @@ static func _test_browser() -> void:
 	await tree.process_frame
 
 	_check("navigate to a folder", browser.navigate_to(_root) and browser.current_dir == _root)
+	await tree.process_frame
+	var row_height = browser.toolbar.size.y
+	browser._edit_path(true)
+	await tree.process_frame
+	_check("typing a path keeps the toolbar height (%s -> %s)" % [row_height, browser.toolbar.size.y], row_height > 0 and browser.toolbar.size.y == row_height)
+	browser._edit_path(false)
 	_check("parent row shown", browser.file_list.get_item_text(0) == FileList.PARENT_ROW_TEXT)
 	_check("missing path refused", not browser.navigate_to(_root + "nope/") and browser.current_dir == _root)
 	_check("navigate to a file selects it", browser.navigate_to(_root + "nested/deep.txt") and browser.current_dir == _root + "nested/" and browser.file_list.get_selected_paths() == PackedStringArray([_root + "nested/deep.txt"]))
@@ -140,6 +163,24 @@ static func _test_browser() -> void:
 	browser.search_bar.clear()
 	await browser._on_query_changed()
 	_check("clearing the search restores the folder", not browser.file_list.is_searching() and browser.file_list.get_item_text(0) == FileList.PARENT_ROW_TEXT)
+
+	browser._on_view_menu_pressed()
+	var menu:PopupMenu = browser._view_menu
+	_check("view menu lists its three toggles", menu.item_count == 3 and not menu.is_item_checked(0) and menu.is_item_checked(1) and not menu.is_item_checked(2))
+	menu.hide()
+	browser._on_view_menu_id(Browser.ViewId.HIDDEN)
+	_check("show hidden lists dotfiles", (_root + ".hidden.txt") in browser.file_list._index_by_path)
+	browser._on_view_menu_id(Browser.ViewId.HIDDEN)
+	_check("hide hidden again", not (_root + ".hidden.txt") in browser.file_list._index_by_path)
+	browser._on_view_menu_id(Browser.ViewId.PREVIEW)
+	_check("view menu hides the preview", not browser.preview_panel.visible)
+	browser._on_view_menu_id(Browser.ViewId.PREVIEW)
+
+	browser.set_state({"show_hidden": true, "audio_autoplay": true, "audio_loop": true})
+	var restored = browser.get_state()
+	_check("new settings round-trip", restored.show_hidden and restored.audio_autoplay and restored.audio_loop)
+	browser.set_state({})
+	_check("settings default off", not browser.get_state().show_hidden and not browser.get_state().audio_autoplay)
 
 	var state = browser.get_state()
 	browser.set_display_as_list(true)

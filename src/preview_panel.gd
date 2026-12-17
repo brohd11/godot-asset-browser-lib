@@ -22,10 +22,20 @@ const MAX_TEXT_BYTES = 4 * 1024 * 1024
 signal open_requested(path:String)
 ## The preview asked to show [param path] in the browser.
 signal navigate_requested(path:String)
+## The audio preview's Autoplay or Loop toggle changed.
+signal audio_settings_changed
 
 ## Models instance as soon as they are selected; off, they wait for the Instance button.
 var auto_instance_models:= true
 var folder_color:= Color(0.53, 0.72, 0.97)
+## Audio starts playing when an audio file is previewed.
+var audio_autoplay:bool:
+	get: return _audio_preview.autoplay
+	set(value): _audio_preview.autoplay = value
+## Audio previews replay from the start when they end.
+var audio_loop:bool:
+	get: return _audio_preview.loop
+	set(value): _audio_preview.loop = value
 
 var active_preview_path:String
 
@@ -50,6 +60,7 @@ var _prompt_action:Callable
 # before they build, also when this panel is used without a Browser.
 func _init() -> void:
 	Icons.register()
+	_audio_preview = AudioViewer.new() # here, so audio_autoplay / audio_loop work before _ready
 
 func _ready() -> void:
 	clip_contents = true
@@ -74,8 +85,8 @@ func _ready() -> void:
 	_texture_preview.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	_texture_preview.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
 
-	_audio_preview = AudioViewer.new()
 	_init_viewer(_audio_preview)
+	_audio_preview.settings_changed.connect(audio_settings_changed.emit)
 
 	_prompt = VBoxContainer.new()
 	_init_viewer(_prompt)
