@@ -1,0 +1,222 @@
+extends RefCounted
+
+## Exercises the browser against a fixture folder written under user:// at run time:
+## images, a glb exported here with GLTFDocument, a wav, text and nested folders.
+
+const FileKinds = preload("res://addons/_lib/asset_browser/src/file_kinds.gd")
+const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
+const ThumbnailCache = preload("res://addons/_lib/asset_browser/src/thumbnail_cache.gd")
+const PreviewPanel = preload("res://addons/_lib/asset_browser/src/preview_panel.gd")
+const Browser = preload("res://addons/_lib/asset_browser/src/browser.gd")
+
+static var _checks:int
+static var _failures:Array[String]
+static var _root:String
+
+
+static func run_tests() -> Dictionary:
+	_checks = 0
+	_failures = []
+	_root = _make_fixture()
+	_test_file_kinds()
+	_test_listing()
+	await _test_thumbnails()
+	await _test_preview_panel()
+	await _test_browser()
+	_remove_dir(_root)
+	var output:Array = ["AssetBrowser: %d checks, %d failures" % [_checks, _failures.size()]]
+	output.append_array(_failures)
+	return {"result": _failures.size(), "output": output, "completed": true}
+
+
+static func _test_file_kinds() -> void:
+	_check("png is an image", FileKinds.get_category("/a/b.PNG") == "Image" and FileKinds.is_image("/a/b.png"))
+	_check("glb previews as a model", FileKinds.get_preview("/a/b.glb") == FileKinds.Preview.MODEL)
+	_check("obj is a model without preview", FileKinds.get_filter_category("/a/b.obj") == "Model" and FileKinds.get_preview("/a/b.obj") == FileKinds.Preview.NONE)
+	_check("tscn previews as text", FileKinds.get_preview("/a/b.tscn") == FileKinds.Preview.TEXT)
+	_check("folders and unknowns", FileKinds.get_category("/a/b/") == FileKinds.FOLDER and FileKinds.get_category("/a/b.xyz") == FileKinds.OTHER)
+	_check("describe", FileKinds.describe("/a/b.wav") == "WAV audio" and FileKinds.describe("/a/") == "Folder")
+	_check("filter menu omits folded variants", not "Model (no preview)" in FileKinds.get_filter_categories())
+
+
+static func _test_listing() -> void:
+	var paths = FileList.get_paths_at_dir(_root)
+	_check("folders come first", paths[0] == _root + "nested/")
+	var names = Array(paths).map(func(p): return p.get_file())
+	_check("natural sort", names.find("file2.txt") < names.find("file10.txt"))
+	_check("hidden files skipped by default", not ".hidden.txt" in names)
+	_check("root detection", FileList.is_root_dir("/") and FileList.is_root_dir("C:/") and not FileList.is_root_dir("/a/"))
+
+
+static func _test_thumbnails() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var cache = ThumbnailCache.new()
+	cache.thumb_size = 64
+	tree.root.add_child(cache)
+	var ready:Dictionary = {}
+	cache.thumbnail_ready.connect(func(path, texture): ready[path] = texture)
+	var big = _root + "big.png"
+	var tiny = _root + "tiny.png"
+	var svg = _root + "icon.svg"
+	var broken = _root + "broken.png"
+	for path in [big, tiny, svg, broken]:
+		_check("first request misses: " + path.get_file(), cache.request(path) == null)
+	await _wait_until(func(): return ready.size() >= 3, 5.0)
+	_check("big image shrinks to fit", ready.has(big) and ready[big].get_width() == 64 and ready[big].get_height() == 32)
+	_check("tiny image grows by a whole factor", ready.has(tiny) and ready[tiny].get_width() == 64)
+	_check("svg rasterizes at thumb size", ready.has(svg) and ready[svg].get_width() == 64)
+	_check("broken image reports nothing", not ready.has(broken))
+	_check("second request hits the cache", cache.request(big) == ready.get(big))
+	cache.queue_free()
+
+
+static func _test_preview_panel() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var panel = PreviewPanel.new()
+	panel.size = Vector2(400, 400)
+	tree.root.add_child(panel)
+	panel.preview_file(_root + "big.png")
+	_check("image preview shows the texture", panel._texture_preview.is_inside_tree() and panel._texture_preview.texture.get_width() == 128)
+	_check("image details include dimensions", panel._details.extra_label.text == "128 × 64")
+	panel.preview_file(_root + "file2.txt")
+	_check("text preview loads the file", panel._text_preview.is_inside_tree() and panel._text_preview.text == "two")
+	panel.preview_file(_root + "tone.wav")
+	_check("audio preview", panel._audio_preview.is_inside_tree())
+	panel.preview_file(_root + "box.glb")
+	await tree.process_frame
+	_check("glb instances in the 3D viewer", panel._scene_preview.is_inside_tree() and not panel._scene_preview.node_3d_viewer.mesh_manager.get_loaded_paths().is_empty())
+	var viewer_3d = panel._scene_preview.node_3d_viewer
+	viewer_3d._on_options_button_clicked() # crashed outside the editor on string icon names
+	var menu:PopupMenu = viewer_3d.right_click_handler.popup
+	_check("3D options menu opens with icons", is_instance_valid(menu) and menu.item_count >= 4 and menu.get_item_icon(0) != null)
+	menu.hide()
+	panel.preview_file(_root + "nested/")
+	_check("folder shows an icon", panel._texture_preview.is_inside_tree() and panel._texture_preview.texture != null)
+	panel.preview_file(_root + "model.obj")
+	_check("obj shows an icon", panel._texture_preview.is_inside_tree())
+	panel.clear()
+	_check("clear empties the panel", panel._preview_vbox.get_child_count() == 0)
+	panel.queue_free()
+	await tree.process_frame
+
+
+static func _test_browser() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var browser = Browser.new()
+	tree.root.add_child(browser)
+	await tree.process_frame
+
+	_check("navigate to a folder", browser.navigate_to(_root) and browser.current_dir == _root)
+	_check("parent row shown", browser.file_list.get_item_text(0) == FileList.PARENT_ROW_TEXT)
+	_check("missing path refused", not browser.navigate_to(_root + "nope/") and browser.current_dir == _root)
+	_check("navigate to a file selects it", browser.navigate_to(_root + "nested/deep.txt") and browser.current_dir == _root + "nested/" and browser.file_list.get_selected_paths() == PackedStringArray([_root + "nested/deep.txt"]))
+	browser.navigate_up()
+	_check("up selects the folder we came from", browser.current_dir == _root and browser.file_list.get_selected_paths() == PackedStringArray([_root + "nested/"]))
+	browser.history_back()
+	_check("history back", browser.current_dir == _root + "nested/")
+	browser.history_forward()
+	_check("history forward", browser.current_dir == _root)
+	_check("~ expands", Browser.expand_path("~/x") == OS.get_environment("HOME").path_join("x"))
+	_check("path sections", Browser._get_dir_sections("/a/b/") == PackedStringArray(["/", "/a/", "/a/b/"]))
+
+	browser.search_bar.line_edit.text = "deep.txt"
+	await browser._on_query_changed()
+	_check("recursive search finds nested files", _result_names(browser) == ["deep.txt"])
+	_check("search hides the parent row", browser.file_list.get_item_text(0) != FileList.PARENT_ROW_TEXT)
+	browser.search_bar.recursive = false
+	await browser._on_query_changed()
+	_check("folder-only search", _result_names(browser).is_empty())
+	browser.search_bar.recursive = true
+	browser.search_bar.line_edit.text = "e:png"
+	await browser._on_query_changed()
+	_check("extension filter", _sorted(_result_names(browser)) == ["big.png", "broken.png", "tiny.png"])
+	browser.search_bar.line_edit.text = ""
+	for i in browser.search_bar.type_filter.item_count:
+		if browser.search_bar.type_filter.get_item_text(i) == "Image":
+			browser.search_bar.type_filter.select(i)
+	var category = browser.search_bar.get_category()
+	await browser._on_query_changed()
+	_check("category filter", category == "Image" and _sorted(_result_names(browser)) == ["big.png", "broken.png", "icon.svg", "tiny.png"])
+	browser.search_bar.clear()
+	await browser._on_query_changed()
+	_check("clearing the search restores the folder", not browser.file_list.is_searching() and browser.file_list.get_item_text(0) == FileList.PARENT_ROW_TEXT)
+
+	var state = browser.get_state()
+	browser.set_display_as_list(true)
+	_check("list view", browser.get_state().display_as_list and browser.file_list.max_columns == 1)
+	browser.set_state(state)
+	_check("state round-trips", browser.get_state().display_as_list == state.display_as_list)
+	browser.queue_free()
+	await tree.process_frame
+
+
+static func _result_names(browser) -> Array:
+	var names = []
+	for i in browser.file_list.item_count:
+		names.append(browser.file_list.get_item_path(i).trim_suffix("/").get_file())
+	return names
+
+static func _sorted(a:Array) -> Array:
+	var b = a.duplicate()
+	b.sort()
+	return b
+
+
+static func _make_fixture() -> String:
+	var root = ProjectSettings.globalize_path("user://asset_browser_test/")
+	_remove_dir(root)
+	DirAccess.make_dir_recursive_absolute(root + "nested/deeper")
+	var big = Image.create_empty(128, 64, false, Image.FORMAT_RGBA8)
+	big.fill(Color.CORNFLOWER_BLUE)
+	big.save_png(root + "big.png")
+	var tiny = Image.create_empty(8, 8, false, Image.FORMAT_RGBA8)
+	tiny.fill(Color.ORANGE)
+	tiny.save_png(root + "tiny.png")
+	_write(root + "broken.png", "not a png")
+	_write(root + "icon.svg", '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#fff"/></svg>')
+	_write(root + "file2.txt", "two")
+	_write(root + "file10.txt", "ten")
+	_write(root + ".hidden.txt", "hidden")
+	_write(root + "model.obj", "v 0 0 0\n")
+	_write(root + "nested/deep.txt", "deep")
+	_write(root + "nested/deeper/deepest.md", "# deepest")
+
+	var wav = AudioStreamWAV.new()
+	wav.format = AudioStreamWAV.FORMAT_16_BITS
+	wav.mix_rate = 22050
+	wav.data = PackedByteArray()
+	wav.data.resize(22050 * 2)
+	wav.save_to_wav(root + "tone.wav")
+
+	var mesh_instance = MeshInstance3D.new()
+	mesh_instance.mesh = BoxMesh.new()
+	var doc = GLTFDocument.new()
+	var state = GLTFState.new()
+	doc.append_from_scene(mesh_instance, state)
+	doc.write_to_filesystem(state, root + "box.glb")
+	mesh_instance.free()
+	return root
+
+static func _write(path:String, text:String) -> void:
+	var file = FileAccess.open(path, FileAccess.WRITE)
+	file.store_string(text)
+
+static func _remove_dir(dir:String) -> void:
+	if not DirAccess.dir_exists_absolute(dir):
+		return
+	for sub in DirAccess.get_directories_at(dir):
+		_remove_dir(dir.path_join(sub))
+	for f in DirAccess.get_files_at(dir):
+		DirAccess.remove_absolute(dir.path_join(f))
+	DirAccess.remove_absolute(dir)
+
+static func _wait_until(condition:Callable, timeout:float) -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var start = Time.get_ticks_msec()
+	while not condition.call() and Time.get_ticks_msec() - start < timeout * 1000:
+		await tree.create_timer(0.05).timeout
+
+static func _check(name:String, passed:bool) -> void:
+	_checks += 1
+	if not passed:
+		_failures.append("FAIL: " + name)

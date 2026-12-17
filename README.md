@@ -1,0 +1,48 @@
+# AssetBrowser
+
+A standalone file browser for game assets, made to run outside the editor: in an exported app or
+a game. It shows a folder as a grid (with image thumbnails) or a list, has a search bar, and
+previews files with [ResourceView](https://github.com/brohd11/godot-resource-view): glTF/FBX
+models in 3D, images, wav/ogg/mp3 with play/seek, and text with syntax colors. Everything is read
+straight from disk; the browsed files don't need to be part of a Godot project.
+
+It takes its design from EditorFS's FileSystem tab, but has none of the editor coupling: no
+FileSystemSingleton, no editor dock, no EditorInterface.
+
+## Usage
+
+```gdscript
+var browser = AssetBrowser.Browser.new()
+add_child(browser)
+browser.navigate_to("~/assets") # a folder, or a file to select and preview
+```
+
+`get_state()` / `set_state()` cover the view options (grid or list, preview visibility and width,
+search scope) for the host to persist. Opening a file uses `OS.shell_open`.
+
+## Parts
+
+- `Browser`: the toolbar (back/forward/up, breadcrumbs, typed path), the search bar, and the
+  file list and preview in a split. Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path,
+  Alt+Left/Right or Cmd+[ / ] history, Cmd+Up up a level, Backspace up a level from the list.
+- `FileList`: an `ItemList` of one folder or of search results, grid or list.
+- `PreviewPanel`: the preview and its details footer.
+- `SearchBar`: filter words (each a subsequence of the file name), `e:png,jpg` for extensions,
+  a type menu, and a subfolders/this-folder toggle.
+- `ThumbnailCache`: image thumbnails decoded on worker threads.
+- `FileKinds`: extension → category, icon and preview kind.
+- `Icons`: editor icons bundled as SVG (Godot, MIT). They're registered with `UIRuntime.Icons`,
+  which uses the live editor theme instead when there is one.
+
+## Notes
+
+- OBJ, .blend and other formats have no runtime loader in Godot, so they get an icon only.
+  The same goes for binary `.scn`. `.tscn` / `.tres` show as text: their dependencies would
+  resolve against this app's `res://`.
+- EXR thumbnails need the EXR loader, which only editor builds include.
+
+Run the tests with:
+
+```sh
+godot --headless --path . --script res://addons/_lib/asset_browser/_export_ignore/test/run_headless.gd
+```

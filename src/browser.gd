@@ -1,0 +1,527 @@
+#! namespace AssetBrowser class Browser
+extends VBoxContainer
+
+## Standalone file browser: toolbar (history, up, breadcrumbs), search bar, file grid/list and a
+## preview panel. Inspired by EditorFS's filesystem_tab.gd, rebuilt without the editor: it browses
+## absolute paths on disk and opens files with the OS.
+
+const PathBar = preload("uid://bw2knsytgo0vu") #! resolve UIRuntime.PathBar
+const GetFilesAsync = preload("uid://r6odl3pgmbp8") #! resolve UtilR.Files.GetFilesAsync
+const Filter = preload("uid://d10l2rjus6c3k") #! resolve UtilR.Strings.Filter
+const UEngine = preload("uid://d3ly5y4q2tx57") #! resolve UtilR.UEngine
+const FileKinds = preload("res://addons/_lib/asset_browser/src/file_kinds.gd")
+const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
+const PreviewPanel = preload("res://addons/_lib/asset_browser/src/preview_panel.gd")
+const SearchBar = preload("res://addons/_lib/asset_browser/src/search_bar.gd")
+const Icons = preload("res://addons/_lib/asset_browser/src/icons/icons.gd")
+
+const MAX_HISTORY = 50
+## Search results past this are dropped; the item list slows down well before a million rows.
+const MAX_RESULTS = 5000
+## Selection settles this long before previewing, so arrowing through models doesn't load each.
+const PREVIEW_DELAY = 0.08
+const SEARCH_DIRS_PER_FRAME = 50
+const DEFAULT_PREVIEW_WIDTH = 360
+
+enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH}
+
+signal current_dir_changed(dir:String)
+
+var current_dir:= ""
+var selected_paths:= PackedStringArray()
+
+var back_button:Button
+var forward_button:Button
+var up_button:Button
+var path_bar:PathBar
+var path_edit:LineEdit
+var search_label:Label
+var edit_path_button:Button
+var view_button:Button
+var preview_button:Button
+var search_bar:SearchBar
+var split:HSplitContainer
+var file_list:FileList
+var preview_panel:PreviewPanel
+
+var _history:= PackedStringArray()
+var _history_index:= -1
+
+var _search_token:= 0
+var _search_cache:= {} # root dir -> every path below it
+var _scan:GetFilesAsync
+var _scan_root:= ""
+signal _scan_finished
+
+var _preview_timer:Timer
+var _pending_preview:= ""
+var _preview_width:= DEFAULT_PREVIEW_WIDTH
+var _context_menu:PopupMenu
+var _context_paths:= PackedStringArray()
+
+
+func _init() -> void:
+	Icons.register()
+
+func _ready() -> void:
+	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	_build()
+	_update_nav_buttons()
+	_apply_preview_width.call_deferred()
+
+func _notification(what:int) -> void:
+	if what == NOTIFICATION_APPLICATION_FOCUS_IN and is_instance_valid(file_list):
+		file_list.refresh() # pick up files changed while away
+		_search_cache.clear()
+
+
+#region Navigation
+
+## Shows [param path]'s folder; a file path also selects and previews the file.
+## False when it doesn't exist.
+func navigate_to(path:String, add_to_history:=true) -> bool:
+	path = expand_path(path)
+	var dir = path
+	var select_file = ""
+	if not dir.ends_with("/"):
+		if DirAccess.dir_exists_absolute(dir):
+			dir += "/"
+		elif FileAccess.file_exists(dir):
+			select_file = dir
+			dir = _as_dir(dir.get_base_dir())
+		else:
+			return false
+	if not DirAccess.dir_exists_absolute(dir):
+		return false
+
+	if search_bar.is_active():
+		search_bar.clear()
+	_end_search()
+
+	current_dir = dir
+	file_list.set_current_dir(dir)
+	_update_path_bar()
+	if add_to_history:
+		_add_to_history(dir)
+	_update_nav_buttons()
+
+	selected_paths = PackedStringArray()
+	if select_file.is_empty():
+		_queue_preview(dir)
+	else:
+		file_list.set_selected_paths([select_file], true)
+		selected_paths = [select_file]
+		_queue_preview(select_file)
+	file_list.grab_focus()
+	current_dir_changed.emit(dir)
+	return true
+
+func navigate_up() -> void:
+	if current_dir.is_empty() or FileList.is_root_dir(current_dir):
+		return
+	var came_from = current_dir.trim_suffix("/")
+	if navigate_to(_as_dir(came_from.get_base_dir())):
+		file_list.set_selected_paths([came_from + "/"], true)
+
+func history_back() -> void:
+	if _history_index > 0:
+		_history_index -= 1
+		navigate_to(_history[_history_index], false)
+		_update_nav_buttons()
+
+func history_forward() -> void:
+	if _history_index < _history.size() - 1:
+		_history_index += 1
+		navigate_to(_history[_history_index], false)
+		_update_nav_buttons()
+
+## "~" expands to the home folder; backslashes become slashes.
+static func expand_path(path:String) -> String:
+	path = path.strip_edges().replace("\\", "/")
+	if path == "~" or path.begins_with("~/"):
+		var home = OS.get_environment("HOME")
+		if home.is_empty():
+			home = OS.get_environment("USERPROFILE").replace("\\", "/")
+		path = home.path_join(path.trim_prefix("~").trim_prefix("/")) if path != "~" else home
+	return path
+
+func _add_to_history(dir:String) -> void:
+	if _history_index >= 0 and _history[_history_index] == dir:
+		return
+	if _history_index < _history.size() - 1:
+		_history = _history.slice(0, _history_index + 1)
+	_history.append(dir)
+	if _history.size() > MAX_HISTORY:
+		_history.remove_at(0)
+	_history_index = _history.size() - 1
+
+func _update_nav_buttons() -> void:
+	back_button.disabled = _history_index <= 0
+	forward_button.disabled = _history_index >= _history.size() - 1
+	up_button.disabled = current_dir.is_empty() or FileList.is_root_dir(current_dir)
+	back_button.tooltip_text = "Back" if back_button.disabled else "Back: %s" % _history[_history_index - 1]
+	forward_button.tooltip_text = "Forward" if forward_button.disabled else "Forward: %s" % _history[_history_index + 1]
+
+func _update_path_bar() -> void:
+	path_bar.clear()
+	var sections = _get_dir_sections(current_dir)
+	for i in sections.size():
+		var section_dir:String = sections[i]
+		var label = section_dir if i == 0 else section_dir.trim_suffix("/").get_file()
+		path_bar.add_section(label)
+		path_bar.set_section_metadata(i, section_dir)
+	if not sections.is_empty():
+		path_bar.select_section(sections.size() - 1)
+	path_edit.text = current_dir
+
+## "/a/b/" -> ["/", "/a/", "/a/b/"]; "C:/a/" -> ["C:/", "C:/a/"].
+static func _get_dir_sections(dir:String) -> PackedStringArray:
+	var sections = PackedStringArray()
+	var parts = dir.trim_suffix("/").split("/")
+	var acc = ""
+	for i in parts.size():
+		acc += parts[i] + "/"
+		if i == 0 or not parts[i].is_empty():
+			sections.append(acc)
+	return sections
+
+static func _as_dir(path:String) -> String:
+	return path if path.ends_with("/") else path + "/"
+
+#endregion
+
+
+#region Search
+
+func _on_query_changed() -> void:
+	if not search_bar.is_active():
+		_end_search()
+		return
+	_search_token += 1
+	var token = _search_token
+	var root = current_dir
+	var pool:PackedStringArray
+	if search_bar.recursive:
+		pool = await _get_recursive_listing(root)
+	else:
+		pool = FileList.get_paths_at_dir(root, file_list.show_hidden)
+	if token != _search_token or root != current_dir:
+		return # a newer query, or navigation, superseded this one
+	var results = _filter_paths(pool)
+	search_label.text = 'Searching "%s"%s' % [root, "" if search_bar.recursive else " (this folder)"]
+	_show_search_label(true)
+	file_list.set_search_results(root, results)
+
+func _end_search() -> void:
+	_search_token += 1
+	if is_instance_valid(_scan):
+		_scan.cancel()
+	_search_cache.clear()
+	_show_search_label(false)
+	file_list.clear_search()
+
+## Every file and folder below [param root], listed over several frames and cached per root.
+func _get_recursive_listing(root:String) -> PackedStringArray:
+	if _search_cache.has(root):
+		return _search_cache[root]
+	if is_instance_valid(_scan) and _scan_root == root:
+		await _scan_finished # already listing it: share the result
+		return _search_cache.get(root, PackedStringArray())
+	if is_instance_valid(_scan):
+		_scan.cancel()
+
+	var scan = GetFilesAsync.open(root, func(): search_bar.set_busy(true))
+	if scan == null:
+		return PackedStringArray()
+	scan.set_settings(true, [], file_list.show_hidden)
+	_scan = scan
+	_scan_root = root
+	var found = await scan.get_files(SEARCH_DIRS_PER_FRAME)
+	if _scan == scan:
+		_scan = null
+		search_bar.set_busy(false)
+	if not scan.was_cancelled():
+		_search_cache[root] = found
+	_scan_finished.emit()
+	return found
+
+func _filter_paths(paths:PackedStringArray) -> PackedStringArray:
+	var exts = search_bar.get_extensions()
+	var category = search_bar.get_category()
+	var words = search_bar.get_words()
+	var pool = paths
+	if not exts.is_empty() or category != "":
+		pool = PackedStringArray()
+		for path in paths:
+			if path.ends_with("/"):
+				continue
+			if not exts.is_empty() and not path.get_extension().to_lower() in exts:
+				continue
+			if category != "" and FileKinds.get_filter_category(path) != category:
+				continue
+			pool.append(path)
+	var results = pool if words.is_empty() else Filter.subsequence_sorted(pool, words, true)
+	if results.size() > MAX_RESULTS:
+		results = results.slice(0, MAX_RESULTS)
+	return results
+
+func _show_search_label(searching:bool) -> void:
+	search_label.visible = searching
+	if searching:
+		path_bar.hide()
+		path_edit.hide()
+	else:
+		path_bar.show()
+
+#endregion
+
+
+#region File list
+
+func _on_left_clicked(path:String, paths:PackedStringArray) -> void:
+	selected_paths = paths
+	_queue_preview(path)
+
+func _on_double_clicked(path:String) -> void:
+	if path.ends_with("/"):
+		navigate_to(path)
+	else:
+		OS.shell_open(path)
+
+func _on_right_clicked(_path:String, paths:PackedStringArray) -> void:
+	selected_paths = paths
+	_show_context_menu(paths, false)
+
+func _on_right_clicked_empty(dir:String) -> void:
+	_show_context_menu([dir], true)
+
+func _queue_preview(path:String) -> void:
+	_pending_preview = path
+	_preview_timer.start(PREVIEW_DELAY)
+
+func _on_preview_timeout() -> void:
+	if preview_panel.visible and not _pending_preview.is_empty():
+		preview_panel.preview_file(_pending_preview)
+
+func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
+	_context_paths = paths
+	_context_menu.clear()
+	var first = paths[0] if not paths.is_empty() else ""
+	if not is_background:
+		_context_menu.add_icon_item(Icons.get_icon(&"ExternalLink"), "Open", MenuId.OPEN)
+	_context_menu.add_icon_item(Icons.get_icon(&"Filesystem"), _reveal_label(), MenuId.REVEAL)
+	_context_menu.add_icon_item(Icons.get_icon(&"ActionCopy"), "Copy Path" if paths.size() < 2 else "Copy Paths", MenuId.COPY_PATH)
+	if is_background:
+		_context_menu.add_separator()
+		_context_menu.add_icon_item(Icons.get_icon(&"Reload"), "Refresh", MenuId.REFRESH)
+	elif file_list.is_searching() and not first.ends_with("/"):
+		_context_menu.add_icon_item(Icons.get_icon(&"Folder"), "Go to Folder", MenuId.OPEN_FOLDER)
+	_context_menu.reset_size()
+	_context_menu.position = Vector2i(get_screen_position() + get_local_mouse_position())
+	_context_menu.popup()
+
+func _on_context_menu_id(id:int) -> void:
+	var paths = _context_paths
+	if paths.is_empty():
+		return
+	match id:
+		MenuId.OPEN:
+			for path in paths:
+				if path.ends_with("/") and paths.size() == 1:
+					navigate_to(path)
+				else:
+					OS.shell_open(path)
+		MenuId.REVEAL:
+			OS.shell_show_in_file_manager(paths[0], true)
+		MenuId.COPY_PATH:
+			DisplayServer.clipboard_set("\n".join(paths))
+		MenuId.OPEN_FOLDER:
+			navigate_to(paths[0])
+		MenuId.REFRESH:
+			file_list.refresh()
+
+static func _reveal_label() -> String:
+	match OS.get_name():
+		"macOS": return "Reveal in Finder"
+		"Windows": return "Show in Explorer"
+	return "Show in File Manager"
+
+#endregion
+
+
+#region View
+
+func set_display_as_list(as_list:bool) -> void:
+	file_list.set_display_as_list(as_list)
+	view_button.icon = Icons.get_icon(&"FileThumbnail" if as_list else &"FileList")
+	view_button.tooltip_text = "Show as grid." if as_list else "Show as list."
+
+func set_preview_visible(shown:bool) -> void:
+	if not shown and preview_panel.visible:
+		_preview_width = int(preview_panel.size.x)
+	preview_panel.visible = shown
+	preview_button.set_pressed_no_signal(shown)
+	if shown:
+		preview_panel.active_preview_path = ""
+		_queue_preview(selected_paths[0] if not selected_paths.is_empty() else current_dir)
+		_apply_preview_width.call_deferred()
+	else:
+		preview_panel.clear()
+
+func get_state() -> Dictionary:
+	return {
+		"display_as_list": file_list.display_as_list,
+		"preview_visible": preview_panel.visible,
+		"preview_width": int(preview_panel.size.x) if preview_panel.visible else _preview_width,
+		"search_recursive": search_bar.recursive,
+	}
+
+func set_state(state:Dictionary) -> void:
+	set_display_as_list(bool(state.get("display_as_list", false)))
+	_preview_width = int(state.get("preview_width", DEFAULT_PREVIEW_WIDTH))
+	search_bar.recursive = bool(state.get("search_recursive", true))
+	set_preview_visible(bool(state.get("preview_visible", true)))
+
+# The preview is the fixed child after the expanding list, so its width is -offset.
+func _apply_preview_width() -> void:
+	if not preview_panel.visible or split.size.x <= 0:
+		return
+	var width = clampi(_preview_width, int(preview_panel.custom_minimum_size.x), int(split.size.x * 0.8))
+	split.split_offset = -width
+
+#endregion
+
+
+func _shortcut_input(event:InputEvent) -> void:
+	if not (event is InputEventKey) or not event.pressed or event.echo:
+		return
+	var key:InputEventKey = event
+	var cmd = key.is_command_or_control_pressed()
+	var handled = true
+	if cmd and key.keycode == KEY_F:
+		search_bar.focus()
+	elif cmd and key.keycode == KEY_L:
+		_edit_path(true)
+	elif (key.alt_pressed and key.keycode == KEY_LEFT) or (cmd and key.keycode == KEY_BRACKETLEFT):
+		history_back()
+	elif (key.alt_pressed and key.keycode == KEY_RIGHT) or (cmd and key.keycode == KEY_BRACKETRIGHT):
+		history_forward()
+	elif cmd and key.keycode == KEY_UP:
+		navigate_up()
+	elif cmd and key.keycode == KEY_DOWN and selected_paths.size() == 1:
+		_on_double_clicked(selected_paths[0])
+	else:
+		handled = false
+	if handled:
+		get_viewport().set_input_as_handled()
+
+func _edit_path(editing:bool) -> void:
+	if search_label.visible:
+		return
+	path_bar.visible = not editing
+	path_edit.visible = editing
+	if editing:
+		path_edit.text = current_dir
+		path_edit.grab_focus()
+		path_edit.select_all()
+
+func _on_path_submitted(text:String) -> void:
+	if navigate_to(text):
+		_edit_path(false)
+	else:
+		path_edit.modulate = Color(1, 0.5, 0.5)
+		get_tree().create_timer(0.4).timeout.connect(func(): path_edit.modulate = Color.WHITE)
+
+
+func _build() -> void:
+	var ui_scale = UEngine.get_ui_scale()
+
+	var toolbar = HBoxContainer.new()
+	add_child(toolbar)
+	back_button = _flat_button(&"Back", history_back, "Back")
+	toolbar.add_child(back_button)
+	forward_button = _flat_button(&"Forward", history_forward, "Forward")
+	toolbar.add_child(forward_button)
+	up_button = _flat_button(&"MoveUp", navigate_up, "Up one folder.")
+	toolbar.add_child(up_button)
+
+	path_bar = PathBar.new()
+	path_bar.show_arrows = true
+	path_bar.arrow_icon = Icons.get_icon(&"PageNext")
+	path_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	toolbar.add_child(path_bar)
+	path_bar.section_pressed.connect(func(idx): navigate_to(path_bar.get_section_metadata(idx)))
+
+	path_edit = LineEdit.new()
+	path_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	path_edit.hide()
+	toolbar.add_child(path_edit)
+	path_edit.text_submitted.connect(_on_path_submitted)
+	path_edit.focus_exited.connect(_edit_path.bind(false))
+	path_edit.gui_input.connect(func(e):
+		if e is InputEventKey and e.pressed and e.keycode == KEY_ESCAPE:
+			_edit_path(false)
+			path_edit.accept_event())
+
+	search_label = Label.new()
+	search_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	search_label.clip_text = true
+	search_label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	search_label.hide()
+	toolbar.add_child(search_label)
+
+	edit_path_button = _flat_button(&"Edit", _edit_path.bind(true), "Type a path (Ctrl/Cmd+L).")
+	toolbar.add_child(edit_path_button)
+	view_button = _flat_button(&"FileList", func(): set_display_as_list(not file_list.display_as_list), "Show as list.")
+	toolbar.add_child(view_button)
+	preview_button = _flat_button(&"Info", Callable(), "Toggle the preview panel.")
+	preview_button.toggle_mode = true
+	preview_button.button_pressed = true
+	preview_button.toggled.connect(set_preview_visible)
+	toolbar.add_child(preview_button)
+
+	search_bar = SearchBar.new()
+	add_child(search_bar)
+	search_bar.query_changed.connect(_on_query_changed)
+
+	split = HSplitContainer.new()
+	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(split)
+	split.resized.connect(_apply_preview_width)
+
+	file_list = FileList.new()
+	file_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	file_list.custom_minimum_size = Vector2(160, 120) * ui_scale
+	split.add_child(file_list)
+	file_list.left_clicked.connect(_on_left_clicked)
+	file_list.double_clicked.connect(_on_double_clicked)
+	file_list.right_clicked.connect(_on_right_clicked)
+	file_list.right_clicked_empty.connect(_on_right_clicked_empty)
+	file_list.navigate_up.connect(navigate_up)
+
+	preview_panel = PreviewPanel.new()
+	preview_panel.size_flags_horizontal = Control.SIZE_FILL
+	preview_panel.custom_minimum_size = Vector2(200, 0) * ui_scale
+	split.add_child(preview_panel)
+	preview_panel.open_requested.connect(OS.shell_open)
+	preview_panel.navigate_requested.connect(navigate_to)
+	split.drag_ended.connect(func(): _preview_width = int(preview_panel.size.x))
+
+	_preview_timer = Timer.new()
+	_preview_timer.one_shot = true
+	add_child(_preview_timer)
+	_preview_timer.timeout.connect(_on_preview_timeout)
+
+	_context_menu = PopupMenu.new()
+	add_child(_context_menu)
+	_context_menu.id_pressed.connect(_on_context_menu_id)
+
+static func _flat_button(icon_name:StringName, callable:Callable, tooltip:String) -> Button:
+	var button = Button.new()
+	button.icon = Icons.get_icon(icon_name)
+	button.theme_type_variation = &"FlatButton"
+	button.focus_mode = Control.FOCUS_NONE
+	button.tooltip_text = tooltip
+	if callable.is_valid():
+		button.pressed.connect(callable)
+	return button
