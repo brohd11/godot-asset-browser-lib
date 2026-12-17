@@ -27,8 +27,10 @@ var _failed:= PackedStringArray()
 func _ready() -> void:
 	set_process(_task_id >= 0)
 
-func _exit_tree() -> void:
-	if _task_id >= 0:
+# On free, not on leaving the tree: re-parenting mid-copy (e.g. stacking panels) mustn't block
+# the UI until a NAS copy finishes.
+func _notification(what:int) -> void:
+	if what == NOTIFICATION_PREDELETE and _task_id >= 0:
 		WorkerThreadPool.wait_for_task_completion(_task_id)
 		_task_id = -1
 

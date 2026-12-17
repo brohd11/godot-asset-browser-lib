@@ -23,6 +23,7 @@ const MAX_RESULTS = 5000
 const PREVIEW_DELAY = 0.08
 const SEARCH_DIRS_PER_FRAME = 50
 const DEFAULT_PREVIEW_WIDTH = 360
+const DEFAULT_STACK_PREVIEW_HEIGHT = 240
 
 enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH}
 enum ViewId {LIST, PREVIEW, HIDDEN}
@@ -62,7 +63,13 @@ signal _scan_finished
 
 var _preview_timer:Timer
 var _pending_preview:= ""
-var _preview_width:= DEFAULT_PREVIEW_WIDTH
+var _pending_autoplay:= true
+var _side_panels:Array[Control] = [] # after file_list in the split, in order; the preview is first
+var _panel_widths:= {} # side panel (or the stack) -> width to show it at (kept while hidden)
+## Stacked mode: the side panels in one column, the preview at the bottom (set_panels_stacked).
+var _stack:VSplitContainer
+var _stacked:= false
+var _stack_preview_height:= DEFAULT_STACK_PREVIEW_HEIGHT
 var _context_menu:PopupMenu
 var _view_menu:PopupMenu
 var _context_paths:= PackedStringArray()
@@ -76,7 +83,7 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build()
 	_update_nav_buttons()
-	_apply_preview_width.call_deferred()
+	_apply_panel_widths.call_deferred()
 
 func _notification(what:int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN and is_instance_valid(file_list):
@@ -291,7 +298,13 @@ func _on_left_clicked(path:String, paths:PackedStringArray) -> void:
 	selected_paths = paths
 	_queue_preview(path)
 
-func _on_double_clicked(path:String) -> void:
+# Double-click / Enter: folders are browsed into; files are only opened on request (open_path).
+func _on_activated(path:String) -> void:
+	if path.ends_with("/"):
+		navigate_to(path)
+
+## Folders are browsed into; files open in their OS app.
+func open_path(path:String) -> void:
 	if path.ends_with("/"):
 		navigate_to(path)
 	else:
@@ -304,13 +317,15 @@ func _on_right_clicked(_path:String, paths:PackedStringArray) -> void:
 func _on_right_clicked_empty(dir:String) -> void:
 	_show_context_menu([dir], true)
 
-func _queue_preview(path:String) -> void:
+## [param allow_autoplay] false for re-showing (not selecting), so Autoplay doesn't fire.
+func _queue_preview(path:String, allow_autoplay:=true) -> void:
 	_pending_preview = path
+	_pending_autoplay = allow_autoplay
 	_preview_timer.start(PREVIEW_DELAY)
 
 func _on_preview_timeout() -> void:
 	if preview_panel.visible and not _pending_preview.is_empty():
-		preview_panel.preview_file(_pending_preview)
+		preview_panel.preview_file(_pending_preview, _pending_autoplay)
 
 func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
 	_context_paths = paths
@@ -335,11 +350,12 @@ func _on_context_menu_id(id:int) -> void:
 		return
 	match id:
 		MenuId.OPEN:
-			for path in paths:
-				if path.ends_with("/") and paths.size() == 1:
-					navigate_to(path)
-				else:
-					OS.shell_open(path)
+			if paths.size() == 1:
+				open_path(paths[0])
+			else:
+				for path in paths:
+					if not path.ends_with("/"):
+						OS.shell_open(path)
 		MenuId.REVEAL:
 			OS.shell_show_in_file_manager(paths[0], true)
 		MenuId.COPY_PATH:
@@ -374,35 +390,45 @@ func set_show_hidden(shown:bool) -> void:
 		_on_query_changed()
 
 func set_preview_visible(shown:bool) -> void:
-	if not shown and preview_panel.visible:
-		_preview_width = int(preview_panel.size.x)
-	preview_panel.visible = shown
+	set_panel_visible(preview_panel, shown)
 	if shown:
-		preview_panel.active_preview_path = ""
-		_queue_preview(selected_paths[0] if not selected_paths.is_empty() else current_dir)
-		_apply_preview_width.call_deferred()
+		_refresh_preview()
 	else:
 		preview_panel.clear()
+
+# Shows the selection (or the folder) again, e.g. after the preview was hidden or re-parented.
+func _refresh_preview() -> void:
+	if not preview_panel.visible:
+		return
+	preview_panel.active_preview_path = ""
+	_queue_preview(selected_paths[0] if not selected_paths.is_empty() else current_dir, false)
 
 func get_state() -> Dictionary:
 	return {
 		"display_as_list": file_list.display_as_list,
 		"preview_visible": preview_panel.visible,
-		"preview_width": int(preview_panel.size.x) if preview_panel.visible else _preview_width,
+		"preview_width": get_panel_width(preview_panel),
 		"search_recursive": search_bar.recursive,
 		"show_hidden": file_list.show_hidden,
 		"audio_autoplay": preview_panel.audio_autoplay,
 		"audio_loop": preview_panel.audio_loop,
+		"panels_stacked": _stacked,
+		"stack_width": get_panel_width(_stack),
+		"stack_preview_height": _get_stack_preview_height(),
 	}
 
 func set_state(state:Dictionary) -> void:
 	set_display_as_list(bool(state.get("display_as_list", false)))
-	_preview_width = int(state.get("preview_width", DEFAULT_PREVIEW_WIDTH))
+	set_panel_width(preview_panel, int(state.get("preview_width", DEFAULT_PREVIEW_WIDTH)))
 	search_bar.recursive = bool(state.get("search_recursive", true))
 	set_preview_visible(bool(state.get("preview_visible", true)))
 	set_show_hidden(bool(state.get("show_hidden", false)))
 	preview_panel.audio_autoplay = bool(state.get("audio_autoplay", false))
 	preview_panel.audio_loop = bool(state.get("audio_loop", false))
+	if state.has("stack_width"):
+		set_panel_width(_stack, int(state.stack_width))
+	_stack_preview_height = int(state.get("stack_preview_height", DEFAULT_STACK_PREVIEW_HEIGHT))
+	set_panels_stacked(bool(state.get("panels_stacked", false)))
 
 func _on_view_menu_pressed() -> void:
 	_view_menu.clear()
@@ -449,12 +475,146 @@ static func _hidden_files_shortcut() -> Shortcut:
 	shortcut.events = [key]
 	return shortcut
 
-# The preview is the fixed child after the expanding list, so its width is -offset.
-func _apply_preview_width() -> void:
-	if not preview_panel.visible or split.size.x <= 0:
+#region Side panels
+
+## Adds [param control] as a fixed-width pane at the right of the split (after the preview), so
+## it shares the row under the toolbar and search bar instead of squeezing them.
+func add_side_panel(control:Control, default_width:int) -> void:
+	control.size_flags_horizontal = Control.SIZE_FILL
+	_side_panels.append(control)
+	_panel_widths[control] = default_width
+	if _stacked:
+		_stack.add_child(control)
+		_stack.move_child(preview_panel, -1) # the preview stays at the bottom
+		control.size_flags_vertical = Control.SIZE_EXPAND_FILL
+		_update_stack_visibility()
+	else:
+		split.add_child(control)
+	_apply_panel_widths.call_deferred()
+
+## Shows or hides a side panel (the preview included), keeping its width for next time.
+func set_panel_visible(control:Control, shown:bool) -> void:
+	if not shown and control.visible and control.get_parent() == split and control.size.x > 0:
+		_panel_widths[control] = int(control.size.x)
+	control.visible = shown
+	_update_stack_visibility()
+	_apply_panel_widths.call_deferred()
+
+## Its side-by-side width (also while hidden or stacked); for the stack, the stack's.
+func get_panel_width(control:Control) -> int:
+	if control.get_parent() == split and control.visible and control.size.x > 0:
+		return int(control.size.x)
+	return int(_panel_widths.get(control, 0))
+
+func set_panel_width(control:Control, width:int) -> void:
+	_panel_widths[control] = width
+	_apply_panel_widths.call_deferred()
+
+func is_panels_stacked() -> bool:
+	return _stacked
+
+## Stacked: the side panels share one column, the others on top and the preview at the bottom,
+## so a preview that needs little room doesn't take a full-height column. Each panel keeps its
+## side-by-side width for when they're unstacked.
+func set_panels_stacked(stacked:bool) -> void:
+	if stacked == _stacked:
 		return
-	var width = clampi(_preview_width, int(preview_panel.custom_minimum_size.x), int(split.size.x * 0.8))
-	split.split_offset = -width
+	_remember_panel_widths()
+	if stacked:
+		if not _panel_widths.has(_stack):
+			var widest = 0
+			for panel in _side_panels:
+				widest = maxi(widest, int(_panel_widths.get(panel, 0)))
+			_panel_widths[_stack] = widest
+		var members = _side_panels.filter(func(panel): return panel != preview_panel)
+		members.append(preview_panel)
+		for panel in members:
+			split.remove_child(panel)
+			_stack.add_child(panel)
+			panel.size_flags_vertical = Control.SIZE_FILL if panel == preview_panel else Control.SIZE_EXPAND_FILL
+	else:
+		for panel in _side_panels:
+			_stack.remove_child(panel)
+			split.add_child(panel)
+			panel.size_flags_vertical = Control.SIZE_FILL
+	_stacked = stacked
+	_update_stack_visibility()
+	_refresh_preview() # leaving the tree stopped audio and cleared the viewer
+	_apply_panel_widths.call_deferred()
+
+func _update_stack_visibility() -> void:
+	_stack.visible = _stacked and _side_panels.any(func(panel): return panel.visible)
+
+func _main_side_panels() -> Array:
+	return [_stack] if _stacked else _side_panels
+
+func _get_stack_preview_height() -> int:
+	if _stacked and preview_panel.visible and preview_panel.size.y > 0 and _stack_visible_count() > 1:
+		return int(preview_panel.size.y)
+	return _stack_preview_height
+
+func _stack_visible_count() -> int:
+	return _stack.get_children().filter(func(child): return child is Control and child.visible).size()
+
+func _remember_panel_widths() -> void:
+	for panel in _main_side_panels():
+		if panel.visible and panel.size.x > 0:
+			_panel_widths[panel] = int(panel.size.x)
+
+func _remember_stack_height() -> void:
+	_stack_preview_height = _get_stack_preview_height()
+
+# In the stack the preview is the fixed child after the expander(s): its height is -offset of the
+# dragger above it; any other draggers stay at their defaults.
+func _apply_stack_height() -> void:
+	if not _stacked or _stack.size.y <= 0:
+		return
+	var shown = _stack.get_children().filter(func(child): return child is Control and child.visible)
+	if shown.size() < 2:
+		return
+	var offsets = PackedInt32Array()
+	offsets.resize(shown.size() - 1)
+	offsets.fill(0)
+	if shown.back() == preview_panel:
+		var separation = _stack.get_theme_constant(&"separation")
+		var others = 0
+		for child in shown:
+			if child != preview_panel:
+				others += int(child.get_combined_minimum_size().y) + separation
+		var most = maxi(int(preview_panel.get_combined_minimum_size().y), int(_stack.size.y) - others)
+		offsets[offsets.size() - 1] = -clampi(_stack_preview_height, int(preview_panel.get_combined_minimum_size().y), most)
+	_stack.split_offsets = offsets
+
+# Panels are fixed children after the only expander (the list), so every dragger's default sits at
+# the far right and its offset is minus everything right of it: the panel widths from there on,
+# plus the separations between them. Hidden panels take no dragger slot.
+# (vault: godot/split-container-multi-offsets.md)
+func _apply_panel_widths() -> void:
+	_apply_stack_height()
+	var shown = _main_side_panels().filter(func(panel): return panel.visible)
+	if shown.is_empty() or split.size.x <= 0:
+		return
+	var separation = split.get_theme_constant(&"separation")
+	var widths = []
+	var total = 0
+	for panel in shown:
+		var width = maxi(int(_panel_widths.get(panel, 0)), int(panel.get_combined_minimum_size().x))
+		widths.append(width)
+		total += width
+	# Leave the list its minimum: shrink the panels proportionally, never below their own minimum.
+	var room = int(split.size.x - file_list.get_combined_minimum_size().x) - separation * shown.size()
+	if total > room and total > 0:
+		for i in widths.size():
+			widths[i] = maxi(int(widths[i] * float(room) / total), int(shown[i].get_combined_minimum_size().x))
+	var offsets = PackedInt32Array()
+	offsets.resize(shown.size())
+	var tail = 0
+	for i in range(shown.size() - 1, -1, -1):
+		tail += widths[i] + (separation if i < shown.size() - 1 else 0)
+		offsets[i] = -tail
+	split.split_offsets = offsets
+
+#endregion
 
 #endregion
 
@@ -478,7 +638,7 @@ func _shortcut_input(event:InputEvent) -> void:
 	elif cmd and key.keycode == KEY_UP:
 		navigate_up()
 	elif cmd and key.keycode == KEY_DOWN and selected_paths.size() == 1:
-		_on_double_clicked(selected_paths[0])
+		open_path(selected_paths[0])
 	else:
 		handled = false
 	if handled:
@@ -561,14 +721,14 @@ func _build() -> void:
 	split = HSplitContainer.new()
 	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_child(split)
-	split.resized.connect(_apply_preview_width)
+	split.resized.connect(_apply_panel_widths)
 
 	file_list = FileList.new()
 	file_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	file_list.custom_minimum_size = Vector2(160, 120) * ui_scale
 	split.add_child(file_list)
 	file_list.left_clicked.connect(_on_left_clicked)
-	file_list.double_clicked.connect(_on_double_clicked)
+	file_list.double_clicked.connect(_on_activated)
 	file_list.right_clicked.connect(_on_right_clicked)
 	file_list.right_clicked_empty.connect(_on_right_clicked_empty)
 	file_list.navigate_up.connect(navigate_up)
@@ -576,10 +736,16 @@ func _build() -> void:
 	preview_panel = PreviewPanel.new()
 	preview_panel.size_flags_horizontal = Control.SIZE_FILL
 	preview_panel.custom_minimum_size = Vector2(200, 0) * ui_scale
-	split.add_child(preview_panel)
+	add_side_panel(preview_panel, DEFAULT_PREVIEW_WIDTH)
+	_stack = VSplitContainer.new()
+	_stack.size_flags_horizontal = Control.SIZE_FILL
+	_stack.hide()
+	split.add_child(_stack)
+	_stack.drag_ended.connect(_remember_stack_height)
+	_stack.resized.connect(_apply_stack_height)
 	preview_panel.open_requested.connect(OS.shell_open)
 	preview_panel.navigate_requested.connect(navigate_to)
-	split.drag_ended.connect(func(): _preview_width = int(preview_panel.size.x))
+	split.drag_ended.connect(_remember_panel_widths)
 
 	_preview_timer = Timer.new()
 	_preview_timer.one_shot = true

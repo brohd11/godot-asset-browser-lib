@@ -1,7 +1,8 @@
 #! namespace AssetBrowser class Workspace
-extends HSplitContainer
+extends VBoxContainer
 
-## The browser with a collections panel beside it. Files go into collections by dragging them
+## The browser with a collections pane in its split (list | preview | collections), under the
+## full-width toolbar and search bar. Files go into collections by dragging them
 ## from the browser or with its right-click "Add to Collection"; selecting a collection's file
 ## previews it in the browser.
 
@@ -17,8 +18,6 @@ var store:CollectionStore
 var browser:Browser
 var collections:CollectionsPanel
 
-var _collections_width:= DEFAULT_COLLECTIONS_WIDTH
-
 
 ## [param collections_dir] defaults to CollectionStore.default_dir().
 func _init(collections_dir:String = "") -> void:
@@ -26,42 +25,35 @@ func _init(collections_dir:String = "") -> void:
 
 func _ready() -> void:
 	browser = Browser.new()
-	browser.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	browser.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	add_child(browser)
 
 	collections = CollectionsPanel.new(store)
-	collections.size_flags_horizontal = Control.SIZE_FILL
 	collections.custom_minimum_size.x = 220
-	add_child(collections)
+	browser.add_side_panel(collections, DEFAULT_COLLECTIONS_WIDTH)
 
 	collections.file_selected.connect(browser.preview_path)
 	collections.show_in_browser_requested.connect(browser.navigate_to)
 	browser.context_menu_about_to_show.connect(_add_collection_menu)
 	browser.add_view_menu_toggle("Show Collections", func(): return collections.visible, set_collections_visible)
-	drag_ended.connect(func(): _collections_width = int(collections.size.x))
-	resized.connect(_apply_collections_width)
-	_apply_collections_width.call_deferred()
+	browser.add_view_menu_toggle("Stack Preview and Collections", browser.is_panels_stacked, browser.set_panels_stacked)
 
 
 func set_collections_visible(shown:bool) -> void:
-	if not shown and collections.visible:
-		_collections_width = int(collections.size.x)
-	collections.visible = shown
-	if shown:
-		_apply_collections_width.call_deferred()
+	browser.set_panel_visible(collections, shown)
 
 func get_state() -> Dictionary:
 	return {
 		"browser": browser.get_state(),
 		"collections_visible": collections.visible,
-		"collections_width": int(collections.size.x) if collections.visible else _collections_width,
+		"collections_width": browser.get_panel_width(collections),
 		"current_collection": collections.get_current_collection(),
 		"copy_destinations": collections.destinations.duplicate(),
 	}
 
 func set_state(state:Dictionary) -> void:
 	browser.set_state(state.get("browser", {}))
-	_collections_width = int(state.get("collections_width", DEFAULT_COLLECTIONS_WIDTH))
+	browser.set_panel_width(collections, int(state.get("collections_width", DEFAULT_COLLECTIONS_WIDTH)))
 	var destinations = state.get("copy_destinations", {})
 	if destinations is Dictionary:
 		collections.destinations = destinations.duplicate()
@@ -94,10 +86,3 @@ func _add_collection_menu(paths:PackedStringArray, menu:PopupMenu) -> void:
 	submenu.content_scale_factor = get_window().content_scale_factor
 	menu.add_submenu_node_item("Add to Collection", submenu)
 	menu.set_item_icon(menu.item_count - 1, Icons.get_icon(&"Add"))
-
-# The panel is the fixed child after the expanding browser, so its width is -offset.
-func _apply_collections_width() -> void:
-	if not collections.visible or size.x <= 0:
-		return
-	var width = clampi(_collections_width, int(collections.custom_minimum_size.x), int(size.x * 0.6))
-	split_offset = -width

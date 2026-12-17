@@ -39,9 +39,11 @@ var audio_loop:bool:
 
 var active_preview_path:String
 
+var _main_vbox:VBoxContainer
 var _preview_vbox:VBoxContainer
 var _details:DetailsPanel
 var _file_size:int = -1
+var _allow_autoplay:= true
 
 var _text_preview:TextViewer
 var _scene_preview:SceneViewer
@@ -65,9 +67,11 @@ func _init() -> void:
 func _ready() -> void:
 	clip_contents = true
 
-	var main_vbox = VBoxContainer.new()
+	_main_vbox = VBoxContainer.new()
+	var main_vbox = _main_vbox
 	add_child(main_vbox)
 	main_vbox.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	main_vbox.minimum_size_changed.connect(update_minimum_size)
 
 	_preview_vbox = VBoxContainer.new()
 	main_vbox.add_child(_preview_vbox)
@@ -115,15 +119,24 @@ func _notification(what:int) -> void:
 				viewer.free()
 
 
+# The column's own minimum (the viewer's plus the details footer), so a short panel (stacked
+# under collections) never clips the details. Width stays free.
+func _get_minimum_size() -> Vector2:
+	if not is_instance_valid(_main_vbox):
+		return Vector2.ZERO
+	return Vector2(0, _main_vbox.get_combined_minimum_size().y)
+
 func clear() -> void:
 	active_preview_path = ""
 	_remove_current_viewer()
 	_details.hide()
 
-func preview_file(path:String) -> void:
+## [param allow_autoplay] false keeps audio from starting, for re-showing rather than selecting.
+func preview_file(path:String, allow_autoplay:=true) -> void:
 	if path == active_preview_path:
 		return
 	active_preview_path = path
+	_allow_autoplay = allow_autoplay
 	var is_dir = path.ends_with("/")
 	_file_size = -1 if is_dir else _get_file_size(path)
 	_details.set_file(path, FileKinds.describe(path), _file_size)
@@ -176,7 +189,7 @@ func _show_viewer(path:String, force_load:=false) -> void:
 				_show_prompt("Instance (Model)", &"PackedScene", _instance_model)
 		Preview.AUDIO:
 			_add_viewer(_audio_preview)
-			_audio_preview.set_path(path)
+			_audio_preview.set_path(path, _allow_autoplay)
 
 func _instance_model() -> void:
 	_remove_current_viewer()

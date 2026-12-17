@@ -18,8 +18,9 @@ browser.navigate_to("~/assets") # a folder, or a file to select and preview
 ```
 
 `get_state()` / `set_state()` cover the view options (grid or list, preview visibility and width,
-hidden files, search scope, audio autoplay and loop) for the host to persist. Opening a file uses
-`OS.shell_open`.
+hidden files, search scope, audio autoplay and loop, stacked panels) for the host to persist. Double-click or
+Enter browses into folders; files open in their OS app only on request (right-click → Open,
+Cmd+Down, or `open_path()`).
 
 `AssetBrowser.Workspace` adds a collections panel beside the browser: named lists of files
 gathered from any folders, copied out together with **Copy to Folder…**.
@@ -36,6 +37,10 @@ workspace.browser.navigate_to("/Volumes/NAS/Audio")
   View, Show Preview and Show Hidden Files), the search bar, and the file list and preview in a
   split. Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path, Ctrl/Cmd+Shift+. hidden files,
   Alt+Left/Right or Cmd+[ / ] history, Cmd+Up up a level, Backspace up a level from the list.
+- Side panels: the preview and anything added with `Browser.add_side_panel()` share the
+  browser's split. `set_panels_stacked(true)` puts them in one column instead, the preview at the
+  bottom (☰ → Stack Preview and Collections in a Workspace). Widths and the stacked preview height
+  are kept in the state.
 - `FileList`: an `ItemList` of one folder or of search results, grid or list.
 - `PreviewPanel`: the preview and its details footer. Audio previews have Autoplay (play on
   selection) and Loop toggles, also reachable as `audio_autoplay` / `audio_loop`.

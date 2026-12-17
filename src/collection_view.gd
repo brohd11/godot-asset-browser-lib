@@ -10,7 +10,7 @@ const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
 const Icons = preload("res://addons/_lib/asset_browser/src/icons/icons.gd")
 const Popups = preload("res://addons/_lib/asset_browser/src/util/popups.gd")
 
-enum MenuId {REMOVE, SHOW_IN_BROWSER, REVEAL, COPY_PATH}
+enum MenuId {OPEN, REMOVE, SHOW_IN_BROWSER, REVEAL, COPY_PATH}
 
 signal file_selected(path:String)
 signal show_in_browser_requested(path:String)
@@ -74,7 +74,6 @@ func _ready() -> void:
 	file_list.set_display_as_list(true)
 	file_list.drop_handler = add_files
 	file_list.left_clicked.connect(func(path, _paths): file_selected.emit(path))
-	file_list.double_clicked.connect(func(path): OS.shell_open(path))
 	file_list.right_clicked.connect(_on_right_clicked)
 	file_list.delete_requested.connect(remove_files)
 
@@ -188,6 +187,7 @@ func _show_status(text:String, can_reveal:bool) -> void:
 func _on_right_clicked(_path:String, paths:PackedStringArray) -> void:
 	_context_paths = paths
 	_context_menu.clear()
+	_context_menu.add_icon_item(Icons.get_icon(&"ExternalLink"), "Open", MenuId.OPEN)
 	_context_menu.add_icon_item(Icons.get_icon(&"Remove"), "Remove from Collection", MenuId.REMOVE)
 	_context_menu.add_separator()
 	_context_menu.add_icon_item(Icons.get_icon(&"Folder"), "Show in Browser", MenuId.SHOW_IN_BROWSER)
@@ -199,6 +199,9 @@ func _on_context_menu_id(id:int) -> void:
 	if _context_paths.is_empty():
 		return
 	match id:
+		MenuId.OPEN:
+			for path in _context_paths:
+				OS.shell_open(path)
 		MenuId.REMOVE: remove_files(_context_paths)
 		MenuId.SHOW_IN_BROWSER: show_in_browser_requested.emit(_context_paths[0])
 		MenuId.REVEAL: OS.shell_show_in_file_manager(_context_paths[0], true)

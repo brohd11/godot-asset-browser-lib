@@ -28,12 +28,12 @@ var _results:Array = [] # [path, mtime, Image or null], filled by worker threads
 func _ready() -> void:
 	set_process(not _queue.is_empty() or not _in_flight.is_empty())
 
-func _exit_tree() -> void:
-	for task_id in _in_flight:
-		WorkerThreadPool.wait_for_task_completion(task_id)
-	_in_flight.clear()
-	_queue.clear()
-	_queued.clear()
+# On free, not on leaving the tree: a re-parent (e.g. stacking panels) shouldn't drop the queue.
+func _notification(what:int) -> void:
+	if what == NOTIFICATION_PREDELETE:
+		for task_id in _in_flight:
+			WorkerThreadPool.wait_for_task_completion(task_id)
+		_in_flight.clear()
 
 
 ## The cached thumbnail, or null. A miss queues the file; thumbnail_ready follows.

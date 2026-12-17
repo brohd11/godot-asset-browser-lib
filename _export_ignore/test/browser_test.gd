@@ -23,6 +23,7 @@ static func run_tests() -> Dictionary:
 	await _test_thumbnails()
 	await _test_preview_panel()
 	await _test_browser()
+	await _test_side_panels()
 	_remove_dir(_root)
 	var output:Array = ["AssetBrowser: %d checks, %d failures" % [_checks, _failures.size()]]
 	output.append_array(_failures)
@@ -85,6 +86,9 @@ static func _test_preview_panel() -> void:
 	_check("audio waits without autoplay", not panel._audio_preview._player.playing)
 	panel.preview_file(_root + "file2.txt")
 	panel.audio_autoplay = true
+	panel.preview_file(_root + "tone.wav", false)
+	_check("re-showing (no autoplay) stays quiet", not panel._audio_preview._player.playing)
+	panel.preview_file(_root + "file2.txt")
 	panel.preview_file(_root + "tone.wav")
 	_check("autoplay plays on selection", panel._audio_preview._player.playing)
 	_check("autoplay toggle shows on", panel._audio_preview._autoplay_button.button_pressed)
@@ -139,6 +143,11 @@ static func _test_browser() -> void:
 	_check("history back", browser.current_dir == _root + "nested/")
 	browser.history_forward()
 	_check("history forward", browser.current_dir == _root)
+	browser.file_list.double_clicked.emit(_root + "file2.txt")
+	_check("activating a file stays put (opening is explicit)", browser.current_dir == _root)
+	browser.file_list.double_clicked.emit(_root + "nested/")
+	_check("activating a folder enters it", browser.current_dir == _root + "nested/")
+	browser.navigate_to(_root)
 	_check("~ expands", Browser.expand_path("~/x") == OS.get_environment("HOME").path_join("x"))
 	_check("path sections", Browser._get_dir_sections("/a/b/") == PackedStringArray(["/", "/a/", "/a/b/"]))
 
@@ -187,9 +196,99 @@ static func _test_browser() -> void:
 	_check("list view", browser.get_state().display_as_list and browser.file_list.max_columns == 1)
 	browser.set_state(state)
 	_check("state round-trips", browser.get_state().display_as_list == state.display_as_list)
+
+	var player = browser.preview_panel._audio_preview._player
+	browser.preview_panel.audio_autoplay = true
+	browser.navigate_to(_root + "tone.wav")
+	await tree.create_timer(0.25).timeout
+	_check("selecting audio autoplays", player.playing)
+	player.stop()
+	browser.set_panels_stacked(true)
+	await tree.create_timer(0.25).timeout
+	_check("stacking re-shows the preview without playing", not player.playing and browser.preview_panel.active_preview_path == _root + "tone.wav")
+	browser.set_panels_stacked(false)
+	await tree.create_timer(0.25).timeout
+	_check("unstacking stays quiet too", not player.playing)
+	browser.set_preview_visible(false)
+	browser.set_preview_visible(true)
+	await tree.create_timer(0.25).timeout
+	_check("showing the preview again stays quiet", not player.playing)
+	browser.navigate_to(_root + "file2.txt")
+	await tree.create_timer(0.25).timeout
+	browser.navigate_to(_root + "tone.wav")
+	await tree.create_timer(0.25).timeout
+	_check("selecting it again autoplays", player.playing)
+	player.stop()
+	browser.preview_panel.audio_autoplay = false
+	await tree.create_timer(0.3).timeout # let the AudioServer free the stopped playback
 	browser.queue_free()
 	await tree.process_frame
 
+
+static func _test_side_panels() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var browser = Browser.new()
+	tree.root.add_child(browser)
+	await tree.process_frame
+	browser.size = Vector2(1100, 600)
+	var side = Control.new()
+	side.custom_minimum_size.x = 100
+	browser.add_side_panel(side, 250)
+	browser.set_panel_width(browser.preview_panel, 300)
+	await _settle_layout()
+	var near = func(a:float, b:float): return absf(a - b) <= 2.0
+	_check("preview and side panel at their widths (%s, %s)" % [browser.preview_panel.size.x, side.size.x], near.call(browser.preview_panel.size.x, 300) and near.call(side.size.x, 250))
+	var toolbar_width = browser.toolbar.size.x
+	browser.set_panel_visible(side, false)
+	await _settle_layout()
+	_check("hiding the side panel keeps the preview width (%s)" % browser.preview_panel.size.x, not side.visible and near.call(browser.preview_panel.size.x, 300))
+	_check("the toolbar keeps its width", browser.toolbar.size.x == toolbar_width)
+	_check("a hidden panel remembers its width", browser.get_panel_width(side) == 250)
+	browser.set_panel_visible(side, true)
+	browser.set_preview_visible(false)
+	await _settle_layout()
+	_check("side panel alone at its width (%s)" % side.size.x, near.call(side.size.x, 250))
+	browser.set_preview_visible(true)
+	await _settle_layout()
+	_check("both back at their widths (%s, %s)" % [browser.preview_panel.size.x, side.size.x], near.call(browser.preview_panel.size.x, 300) and near.call(side.size.x, 250))
+	browser.set_panel_width(side, 5000)
+	await _settle_layout()
+	_check("an oversized panel leaves the list its minimum (%s)" % browser.file_list.size.x, browser.file_list.size.x >= browser.file_list.get_combined_minimum_size().x - 1)
+
+	browser.set_panel_width(side, 250)
+	browser.set_panel_width(browser._stack, 320)
+	browser._stack_preview_height = 180
+	await _settle_layout()
+	browser.set_panels_stacked(true)
+	await _settle_layout()
+	var stack = browser._stack
+	_check("stacking moves both panels into one column, preview last", stack.visible and side.get_parent() == stack and stack.get_child(stack.get_child_count() - 1) == browser.preview_panel)
+	_check("stack width and preview height (%s, %s)" % [stack.size.x, browser.preview_panel.size.y], near.call(stack.size.x, 320) and near.call(browser.preview_panel.size.y, 180))
+	_check("stacked panels keep their side-by-side widths", browser.get_panel_width(browser.preview_panel) == 300 and browser.get_panel_width(side) == 250)
+	browser.set_preview_visible(false)
+	await _settle_layout()
+	_check("without the preview the other panel fills the stack", stack.visible and near.call(side.size.y, stack.size.y))
+	browser.set_preview_visible(true)
+	await _settle_layout()
+	_check("the preview comes back at its height (%s)" % browser.preview_panel.size.y, near.call(browser.preview_panel.size.y, 180))
+	var stacked_state = browser.get_state()
+	_check("stacked state", stacked_state.panels_stacked and near.call(stacked_state.stack_width, 320) and near.call(stacked_state.stack_preview_height, 180))
+	browser.set_panels_stacked(false)
+	await _settle_layout()
+	_check("unstacking restores the order and widths (%s, %s)" % [browser.preview_panel.size.x, side.size.x],
+		not stack.visible and side.get_parent() == browser.split and browser.preview_panel.get_index() < side.get_index()
+		and near.call(browser.preview_panel.size.x, 300) and near.call(side.size.x, 250))
+	browser.set_state(stacked_state)
+	await _settle_layout()
+	_check("state restores stacking", browser.is_panels_stacked() and near.call(stack.size.x, 320))
+	browser.set_panels_stacked(false)
+	browser.queue_free()
+	await tree.process_frame
+
+static func _settle_layout() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	for i in 3:
+		await tree.process_frame
 
 static func _result_names(browser) -> Array:
 	var names = []
@@ -225,8 +324,9 @@ static func _make_fixture() -> String:
 	var wav = AudioStreamWAV.new()
 	wav.format = AudioStreamWAV.FORMAT_16_BITS
 	wav.mix_rate = 22050
-	wav.data = PackedByteArray()
-	wav.data.resize(22050 * 2)
+	var samples = PackedByteArray()
+	samples.resize(22050 * 2 * 10) # 10 s of silence. (wav.data.resize() would resize a copy.)
+	wav.data = samples
 	wav.save_to_wav(root + "tone.wav")
 
 	var mesh_instance = MeshInstance3D.new()
