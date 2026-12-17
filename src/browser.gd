@@ -11,6 +11,7 @@ const Filter = preload("uid://d10l2rjus6c3k") #! resolve UtilR.Strings.Filter
 const UEngine = preload("uid://d3ly5y4q2tx57") #! resolve UtilR.UEngine
 const FileKinds = preload("res://addons/_lib/asset_browser/src/file_kinds.gd")
 const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
+const PlacesPanel = preload("res://addons/_lib/asset_browser/src/places_panel.gd")
 const PreviewPanel = preload("res://addons/_lib/asset_browser/src/preview_panel.gd")
 const SearchBar = preload("res://addons/_lib/asset_browser/src/search_bar.gd")
 const Icons = preload("res://addons/_lib/asset_browser/src/icons/icons.gd")
@@ -22,15 +23,18 @@ const MAX_RESULTS = 5000
 ## Selection settles this long before previewing, so arrowing through models doesn't load each.
 const PREVIEW_DELAY = 0.08
 const SEARCH_DIRS_PER_FRAME = 50
+const DEFAULT_PLACES_WIDTH = 170
 const DEFAULT_PREVIEW_WIDTH = 360
 const DEFAULT_STACK_PREVIEW_HEIGHT = 240
 
-enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH}
-enum ViewId {LIST, PREVIEW, HIDDEN}
+enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH, ADD_TO_PLACES}
+enum PathBarMenuId {ADD_TO_PLACES, REVEAL, COPY_PATH}
+enum ViewId {LIST, PREVIEW, PLACES, HIDDEN}
 ## View menu ids from here on belong to add_view_menu_toggle.
 const HOST_VIEW_ID_START = 100
 
 signal current_dir_changed(dir:String)
+signal places_changed
 ## Right-click on files, before the menu shows: the host may add items to [param menu] (e.g. a
 ## submenu with its own id_pressed). Submenus added with add_submenu_node_item are freed on the next show.
 signal context_menu_about_to_show(paths:PackedStringArray, menu:PopupMenu)
@@ -47,7 +51,10 @@ var path_edit:LineEdit
 var search_label:Label
 var edit_path_button:Button
 var view_menu_button:Button
+var places_button:Button
 var search_bar:SearchBar
+var outer_split:HSplitContainer
+var places_panel:PlacesPanel
 var split:HSplitContainer
 var file_list:FileList
 var preview_panel:PreviewPanel
@@ -64,6 +71,7 @@ signal _scan_finished
 var _preview_timer:Timer
 var _pending_preview:= ""
 var _pending_autoplay:= true
+var _places_width:= DEFAULT_PLACES_WIDTH
 var _side_panels:Array[Control] = [] # after file_list in the split, in order; the preview is first
 var _panel_widths:= {} # side panel (or the stack) -> width to show it at (kept while hidden)
 ## Stacked mode: the side panels in one column, the preview at the bottom (set_panels_stacked).
@@ -71,8 +79,10 @@ var _stack:VSplitContainer
 var _stacked:= false
 var _stack_preview_height:= DEFAULT_STACK_PREVIEW_HEIGHT
 var _context_menu:PopupMenu
+var _path_bar_menu:PopupMenu
 var _view_menu:PopupMenu
 var _context_paths:= PackedStringArray()
+var _path_bar_context_dir:= ""
 var _host_view_toggles:Array = [] # [label, is_on:Callable, set_on:Callable]
 
 
@@ -83,12 +93,15 @@ func _ready() -> void:
 	set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	_build()
 	_update_nav_buttons()
+	_apply_places_width.call_deferred()
 	_apply_panel_widths.call_deferred()
 
 func _notification(what:int) -> void:
 	if what == NOTIFICATION_APPLICATION_FOCUS_IN and is_instance_valid(file_list):
 		file_list.refresh() # pick up files changed while away
 		_search_cache.clear()
+		if is_instance_valid(places_panel):
+			places_panel.refresh_existence()
 
 
 #region Navigation
@@ -115,6 +128,7 @@ func navigate_to(path:String, add_to_history:=true) -> bool:
 	_end_search()
 
 	current_dir = dir
+	places_panel.set_current_dir(dir)
 	file_list.set_current_dir(dir)
 	_update_path_bar()
 	if add_to_history:
@@ -336,13 +350,24 @@ func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
 	_context_menu.add_icon_item(Icons.get_icon(&"Filesystem"), _reveal_label(), MenuId.REVEAL)
 	_context_menu.add_icon_item(Icons.get_icon(&"ActionCopy"), "Copy Path" if paths.size() < 2 else "Copy Paths", MenuId.COPY_PATH)
 	if is_background:
+		if not current_dir.is_empty() and not places_panel.has_path(current_dir):
+			_context_menu.add_separator()
+			_context_menu.add_icon_item(Icons.get_icon(&"Add"), "Add Folder to Places", MenuId.ADD_TO_PLACES)
 		_context_menu.add_separator()
 		_context_menu.add_icon_item(Icons.get_icon(&"Reload"), "Refresh", MenuId.REFRESH)
 	elif file_list.is_searching() and not first.ends_with("/"):
 		_context_menu.add_icon_item(Icons.get_icon(&"Folder"), "Go to Folder", MenuId.OPEN_FOLDER)
 	if not is_background:
+		if _has_unbookmarked_folder(paths):
+			_context_menu.add_icon_item(Icons.get_icon(&"Add"), "Add to Places", MenuId.ADD_TO_PLACES)
 		context_menu_about_to_show.emit(paths, _context_menu)
 	Popups.popup_menu_at_mouse(_context_menu, self)
+
+func _has_unbookmarked_folder(paths:PackedStringArray) -> bool:
+	for path in paths:
+		if path.ends_with("/") and not places_panel.has_path(path):
+			return true
+	return false
 
 func _on_context_menu_id(id:int) -> void:
 	var paths = _context_paths
@@ -364,6 +389,33 @@ func _on_context_menu_id(id:int) -> void:
 			navigate_to(paths[0])
 		MenuId.REFRESH:
 			file_list.refresh()
+		MenuId.ADD_TO_PLACES:
+			if places_panel.add_places(paths) > 0:
+				set_places_visible(true)
+
+func _on_path_bar_right_clicked(idx:int) -> void:
+	var dir = str(path_bar.get_section_metadata(idx))
+	if dir.is_empty():
+		return
+	_path_bar_context_dir = dir
+	_path_bar_menu.clear()
+	if not places_panel.has_path(dir):
+		_path_bar_menu.add_icon_item(Icons.get_icon(&"Add"), "Add to Places", PathBarMenuId.ADD_TO_PLACES)
+	_path_bar_menu.add_icon_item(Icons.get_icon(&"Filesystem"), _reveal_label(), PathBarMenuId.REVEAL)
+	_path_bar_menu.add_icon_item(Icons.get_icon(&"ActionCopy"), "Copy Path", PathBarMenuId.COPY_PATH)
+	Popups.popup_menu_at_mouse(_path_bar_menu, self)
+
+func _on_path_bar_menu_id(id:int) -> void:
+	if _path_bar_context_dir.is_empty():
+		return
+	match id:
+		PathBarMenuId.ADD_TO_PLACES:
+			if places_panel.add_place(_path_bar_context_dir):
+				set_places_visible(true)
+		PathBarMenuId.REVEAL:
+			OS.shell_show_in_file_manager(_path_bar_context_dir, true)
+		PathBarMenuId.COPY_PATH:
+			DisplayServer.clipboard_set(_path_bar_context_dir)
 
 static func _reveal_label() -> String:
 	match OS.get_name():
@@ -396,6 +448,34 @@ func set_preview_visible(shown:bool) -> void:
 	else:
 		preview_panel.clear()
 
+func set_places_visible(shown:bool) -> void:
+	if not shown and places_panel.visible and places_panel.size.x > 0:
+		_places_width = int(places_panel.size.x)
+	places_panel.visible = shown
+	places_button.set_pressed_no_signal(shown)
+	_apply_places_width.call_deferred()
+
+func get_places_width() -> int:
+	if places_panel.visible and places_panel.size.x > 0:
+		return int(places_panel.size.x)
+	return _places_width
+
+func set_places_width(width:int) -> void:
+	_places_width = width
+	_apply_places_width.call_deferred()
+
+func _remember_places_width() -> void:
+	if places_panel.visible and places_panel.size.x > 0:
+		_places_width = int(places_panel.size.x)
+
+func _apply_places_width() -> void:
+	if not places_panel.visible or outer_split.size.x <= 0:
+		return
+	var separation = outer_split.get_theme_constant(&"separation")
+	var min_width = int(places_panel.get_combined_minimum_size().x)
+	var max_width = maxi(min_width, int(outer_split.size.x - split.get_combined_minimum_size().x) - separation)
+	outer_split.split_offset = clampi(_places_width, min_width, max_width)
+
 # Shows the selection (or the folder) again, e.g. after the preview was hidden or re-parented.
 func _refresh_preview() -> void:
 	if not preview_panel.visible:
@@ -408,6 +488,9 @@ func get_state() -> Dictionary:
 		"display_as_list": file_list.display_as_list,
 		"preview_visible": preview_panel.visible,
 		"preview_width": get_panel_width(preview_panel),
+		"places_visible": places_panel.visible,
+		"places_width": get_places_width(),
+		"places": places_panel.get_places(),
 		"search_recursive": search_bar.recursive,
 		"show_hidden": file_list.show_hidden,
 		"audio_autoplay": preview_panel.audio_autoplay,
@@ -420,6 +503,10 @@ func get_state() -> Dictionary:
 func set_state(state:Dictionary) -> void:
 	set_display_as_list(bool(state.get("display_as_list", false)))
 	set_panel_width(preview_panel, int(state.get("preview_width", DEFAULT_PREVIEW_WIDTH)))
+	if state.has("places") and state.places is Array:
+		places_panel.set_places(state.places)
+	set_places_visible(bool(state.get("places_visible", true)))
+	set_places_width(int(state.get("places_width", DEFAULT_PLACES_WIDTH)))
 	search_bar.recursive = bool(state.get("search_recursive", true))
 	set_preview_visible(bool(state.get("preview_visible", true)))
 	set_show_hidden(bool(state.get("show_hidden", false)))
@@ -434,6 +521,8 @@ func _on_view_menu_pressed() -> void:
 	_view_menu.clear()
 	_view_menu.add_check_item("List View", ViewId.LIST)
 	_view_menu.set_item_checked(_view_menu.item_count - 1, file_list.display_as_list)
+	_view_menu.add_check_item("Show Places", ViewId.PLACES)
+	_view_menu.set_item_checked(_view_menu.item_count - 1, places_panel.visible)
 	_view_menu.add_check_item("Show Preview", ViewId.PREVIEW)
 	_view_menu.set_item_checked(_view_menu.item_count - 1, preview_panel.visible)
 	_view_menu.add_check_item("Show Hidden Files", ViewId.HIDDEN)
@@ -450,6 +539,7 @@ func _on_view_menu_pressed() -> void:
 func _on_view_menu_id(id:int) -> void:
 	match id:
 		ViewId.LIST: set_display_as_list(not file_list.display_as_list)
+		ViewId.PLACES: set_places_visible(not places_panel.visible)
 		ViewId.PREVIEW: set_preview_visible(not preview_panel.visible)
 		ViewId.HIDDEN: set_show_hidden(not file_list.show_hidden)
 		_:
@@ -689,6 +779,7 @@ func _build() -> void:
 	path_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	toolbar.add_child(path_bar)
 	path_bar.section_pressed.connect(func(idx): navigate_to(path_bar.get_section_metadata(idx)))
+	path_bar.section_right_clicked.connect(_on_path_bar_right_clicked)
 	path_bar.resized.connect(_hold_toolbar_height)
 
 	path_edit = LineEdit.new()
@@ -714,13 +805,40 @@ func _build() -> void:
 	view_menu_button = _flat_button(&"TripleBar", _on_view_menu_pressed, "View options")
 	toolbar.add_child(view_menu_button)
 
+	var search_row = HBoxContainer.new()
+	add_child(search_row)
+	places_button = _flat_button(&"Panels2", Callable(), "Toggle Places sidebar.")
+	places_button.toggle_mode = true
+	places_button.button_pressed = true
+	places_button.toggled.connect(set_places_visible)
+	search_row.add_child(places_button)
+	search_row.add_child(VSeparator.new())
 	search_bar = SearchBar.new()
-	add_child(search_bar)
+	search_bar.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	search_row.add_child(search_bar)
 	search_bar.query_changed.connect(_on_query_changed)
 
+	outer_split = HSplitContainer.new()
+	outer_split.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	add_child(outer_split)
+	outer_split.drag_ended.connect(_remember_places_width)
+	outer_split.resized.connect(_apply_places_width)
+
+	places_panel = PlacesPanel.new()
+	places_panel.size_flags_horizontal = Control.SIZE_FILL
+	places_panel.custom_minimum_size = Vector2(120, 0) * ui_scale
+	places_panel.set_places(PlacesPanel.default_places())
+	outer_split.add_child(places_panel)
+	places_panel.place_selected.connect(navigate_to)
+	places_panel.add_current_requested.connect(func(): places_panel.add_place(current_dir))
+	places_panel.places_changed.connect(func():
+		places_panel.set_current_dir(current_dir)
+		places_changed.emit())
+
 	split = HSplitContainer.new()
+	split.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	add_child(split)
+	outer_split.add_child(split)
 	split.resized.connect(_apply_panel_widths)
 
 	file_list = FileList.new()
@@ -755,6 +873,10 @@ func _build() -> void:
 	_context_menu = PopupMenu.new()
 	add_child(_context_menu)
 	_context_menu.id_pressed.connect(_on_context_menu_id)
+
+	_path_bar_menu = PopupMenu.new()
+	add_child(_path_bar_menu)
+	_path_bar_menu.id_pressed.connect(_on_path_bar_menu_id)
 
 	_view_menu = PopupMenu.new()
 	add_child(_view_menu)

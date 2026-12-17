@@ -17,8 +17,9 @@ add_child(browser)
 browser.navigate_to("~/assets") # a folder, or a file to select and preview
 ```
 
-`get_state()` / `set_state()` cover the view options (grid or list, preview visibility and width,
-hidden files, search scope, audio autoplay and loop, stacked panels) for the host to persist. Double-click or
+`get_state()` / `set_state()` cover the view options (grid or list, places list/visibility/width,
+preview visibility and width, hidden files, search scope, audio autoplay and loop, stacked panels)
+for the host to persist. Double-click or
 Enter browses into folders; files open in their OS app only on request (right-click → Open,
 Cmd+Down, or `open_path()`).
 
@@ -34,9 +35,14 @@ workspace.browser.navigate_to("/Volumes/NAS/Audio")
 ## Parts
 
 - `Browser`: the toolbar (back/forward/up, breadcrumbs, typed path, and a ☰ view menu with List
-  View, Show Preview and Show Hidden Files), the search bar, and the file list and preview in a
-  split. Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path, Ctrl/Cmd+Shift+. hidden files,
+  View, Show Places, Show Preview and Show Hidden Files), the search bar (with a Places sidebar
+  toggle button beside the scope toggle), and the Places sidebar, file list and preview in splits.
+  Keys: Ctrl/Cmd+F search, Ctrl/Cmd+L type a path, Ctrl/Cmd+Shift+. hidden files,
   Alt+Left/Right or Cmd+[ / ] history, Cmd+Up up a level, Backspace up a level from the list.
+- `PlacesPanel`: single-list folder bookmarks on the left of the file list (defaults to Home,
+  Desktop and Downloads when present). Click a place to navigate; add folders via the header `+`
+  button, dragging from the file list, or right-clicking folders / background / breadcrumbs → Add
+  to Places; drag items to reorder; right-click an item to rename, remove, reveal, or copy path.
 - Side panels: the preview and anything added with `Browser.add_side_panel()` share the
   browser's split. `set_panels_stacked(true)` puts them in one column instead, the preview at the
   bottom (☰ → Stack Preview and Collections in a Workspace). Widths and the stacked preview height

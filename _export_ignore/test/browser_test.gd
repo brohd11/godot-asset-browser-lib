@@ -7,6 +7,7 @@ const FileKinds = preload("res://addons/_lib/asset_browser/src/file_kinds.gd")
 const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
 const ThumbnailCache = preload("res://addons/_lib/asset_browser/src/thumbnail_cache.gd")
 const PreviewPanel = preload("res://addons/_lib/asset_browser/src/preview_panel.gd")
+const PlacesPanel = preload("res://addons/_lib/asset_browser/src/places_panel.gd")
 const Browser = preload("res://addons/_lib/asset_browser/src/browser.gd")
 
 static var _checks:int
@@ -24,6 +25,7 @@ static func run_tests() -> Dictionary:
 	await _test_preview_panel()
 	await _test_browser()
 	await _test_side_panels()
+	await _test_places()
 	_remove_dir(_root)
 	var output:Array = ["AssetBrowser: %d checks, %d failures" % [_checks, _failures.size()]]
 	output.append_array(_failures)
@@ -175,7 +177,7 @@ static func _test_browser() -> void:
 
 	browser._on_view_menu_pressed()
 	var menu:PopupMenu = browser._view_menu
-	_check("view menu lists its three toggles", menu.item_count == 3 and not menu.is_item_checked(0) and menu.is_item_checked(1) and not menu.is_item_checked(2))
+	_check("view menu lists its four toggles", menu.item_count == 4 and not menu.is_item_checked(0) and menu.is_item_checked(1) and menu.is_item_checked(2) and not menu.is_item_checked(3))
 	menu.hide()
 	browser._on_view_menu_id(Browser.ViewId.HIDDEN)
 	_check("show hidden lists dotfiles", (_root + ".hidden.txt") in browser.file_list._index_by_path)
@@ -282,6 +284,111 @@ static func _test_side_panels() -> void:
 	await _settle_layout()
 	_check("state restores stacking", browser.is_panels_stacked() and near.call(stack.size.x, 320))
 	browser.set_panels_stacked(false)
+	browser.queue_free()
+	await tree.process_frame
+
+static func _test_places() -> void:
+	var tree = Engine.get_main_loop() as SceneTree
+	var nested = _root + "nested/"
+	var deeper = _root + "nested/deeper/"
+	var missing = _root + "does_not_exist/"
+
+	var panel = PlacesPanel.new()
+	panel.size = Vector2(200, 300)
+	tree.root.add_child(panel)
+	await tree.process_frame
+	var changes = [0]
+	panel.places_changed.connect(func(): changes[0] += 1)
+	_check("places starts empty with hint", panel.item_list.item_count == 0 and panel.empty_label.visible)
+	_check("add_place normalizes and adds", panel.add_place(_root.trim_suffix("/")) and panel.has_path(_root) and panel.item_list.item_count == 1 and not panel.empty_label.visible)
+	_check("duplicate place rejected", not panel.add_place(_root))
+	_check("add_places skips files and duplicates", panel.add_places(PackedStringArray([_root, _root + "file2.txt", nested])) == 1 and panel.item_list.item_count == 2)
+	_check("missing place uses broken icon", panel.add_place(missing) and panel.item_list.get_item_icon(2) == AssetBrowser.Icons.get_icon(&"FileBroken"))
+	_check("rename_at updates display name", panel.rename_at(1, "Subfolder") and panel.item_list.get_item_text(1) == "Subfolder")
+	panel.move_item(1, 0)
+	_check("move_item reorders places", panel.get_places()[0].path == nested and panel.get_places()[1].path == _root)
+	panel.remove_at(2)
+	_check("remove_at deletes place", not panel.has_path(missing) and panel.item_list.item_count == 2)
+	_check("places mutations emit places_changed", changes[0] >= 5)
+
+	var file_drag = {"type": FileList.DRAG_TYPE, "files": [_root + "file2.txt"], "from": null}
+	var dup_drag = {"type": FileList.DRAG_TYPE, "files": [nested], "from": null}
+	var dir_drag = {"type": FileList.DRAG_TYPE, "files": [deeper], "from": null}
+	_check("places rejects file-only and duplicate drops", not panel._can_drop_list_data(Vector2.ZERO, file_drag) and not panel._can_drop_list_data(Vector2.ZERO, dup_drag))
+	_check("places accepts new folder drop", panel._can_drop_list_data(Vector2.ZERO, dir_drag))
+	panel._drop_list_data(Vector2.ZERO, dir_drag)
+	_check("dropping folder adds it to places", panel.has_path(deeper) and panel.item_list.item_count == 3)
+	await tree.process_frame
+	var reorder_drag = {"type": PlacesPanel.DRAG_TYPE, "from": panel, "index": 2}
+	_check("places accepts internal reorder drag", panel._can_drop_list_data(Vector2.ZERO, reorder_drag))
+	panel._drop_list_data(panel.item_list.get_item_rect(0).get_center(), reorder_drag)
+	_check("internal drop moves item to target slot", panel.get_places()[0].path == deeper)
+	panel.queue_free()
+	await tree.process_frame
+
+	var browser = Browser.new()
+	tree.root.add_child(browser)
+	await tree.process_frame
+	browser.size = Vector2(1100, 600)
+	await _settle_layout()
+	var near = func(a:float, b:float): return absf(a - b) <= 2.0
+
+	browser.places_panel.set_places([])
+	browser.navigate_to(_root)
+	_check("add button enabled for unbookmarked dir", not browser.places_panel.add_button.disabled)
+	browser.places_panel.add_button.pressed.emit()
+	_check("add button bookmarks current dir and disables", browser.places_panel.has_path(_root) and browser.places_panel.add_button.disabled)
+
+	browser._show_context_menu(PackedStringArray([nested]), false)
+	var has_add = func(m:PopupMenu, text:String):
+		for i in m.item_count:
+			if m.get_item_text(i) == text:
+				return true
+		return false
+	_check("folder context menu offers Add to Places", has_add.call(browser._context_menu, "Add to Places"))
+	browser._context_menu.hide()
+	browser.set_places_visible(false)
+	browser._on_context_menu_id(Browser.MenuId.ADD_TO_PLACES)
+	_check("Add to Places adds folder and reveals sidebar", browser.places_panel.has_path(nested) and browser.places_panel.visible and browser.places_button.button_pressed)
+	browser._show_context_menu(PackedStringArray([nested]), false)
+	_check("already-bookmarked folder omits Add to Places", not has_add.call(browser._context_menu, "Add to Places"))
+	browser._context_menu.hide()
+	browser._show_context_menu(PackedStringArray([_root + "file2.txt"]), false)
+	_check("file context menu omits Add to Places", not has_add.call(browser._context_menu, "Add to Places"))
+	browser._context_menu.hide()
+
+	browser.navigate_to(deeper)
+	browser._show_context_menu(PackedStringArray([deeper]), true)
+	_check("background context menu offers Add Folder to Places", has_add.call(browser._context_menu, "Add Folder to Places"))
+	browser._context_menu.hide()
+
+	browser._on_path_bar_right_clicked(browser.path_bar.get_section_count() - 1)
+	_check("path bar right-click offers Add to Places", has_add.call(browser._path_bar_menu, "Add to Places"))
+	browser._path_bar_menu.hide()
+
+	browser.places_panel._on_item_selected(1)
+	_check("clicking a place navigates the browser", browser.current_dir == nested)
+
+	browser.set_places_width(210)
+	browser.set_panel_width(browser.preview_panel, 300)
+	await _settle_layout()
+	_check("places and preview at their widths (%s, %s)" % [browser.places_panel.size.x, browser.preview_panel.size.x],
+		near.call(browser.places_panel.size.x, 210) and near.call(browser.preview_panel.size.x, 300))
+	browser.places_button.button_pressed = false
+	await _settle_layout()
+	_check("toolbar button hides places and keeps preview width", not browser.places_panel.visible and near.call(browser.preview_panel.size.x, 300) and browser.get_places_width() == 210)
+	browser._on_view_menu_id(Browser.ViewId.PLACES)
+	await _settle_layout()
+	_check("view menu restores places and button syncs (%s)" % browser.places_panel.size.x,
+		browser.places_panel.visible and browser.places_button.button_pressed and near.call(browser.places_panel.size.x, 210))
+
+	var saved = browser.get_state()
+	browser.set_state({"places": [], "places_visible": false, "places_width": 190})
+	await _settle_layout()
+	_check("set_state preserves explicit empty places list", browser.places_panel.get_places().is_empty() and not browser.places_panel.visible and browser.get_places_width() == 190)
+	browser.set_state(saved)
+	await _settle_layout()
+	_check("state round-trips places list, visibility, and width", browser.places_panel.has_path(nested) and browser.places_panel.visible and near.call(browser.places_panel.size.x, 210))
 	browser.queue_free()
 	await tree.process_frame
 
