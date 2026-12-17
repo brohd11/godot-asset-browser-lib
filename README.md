@@ -21,6 +21,15 @@ browser.navigate_to("~/assets") # a folder, or a file to select and preview
 hidden files, search scope, audio autoplay and loop) for the host to persist. Opening a file uses
 `OS.shell_open`.
 
+`AssetBrowser.Workspace` adds a collections panel beside the browser: named lists of files
+gathered from any folders, copied out together with **Copy to Folder…**.
+
+```gdscript
+var workspace = AssetBrowser.Workspace.new() # collections in CollectionStore.default_dir()
+add_child(workspace)
+workspace.browser.navigate_to("/Volumes/NAS/Audio")
+```
+
 ## Parts
 
 - `Browser`: the toolbar (back/forward/up, breadcrumbs, typed path, and a ☰ view menu with List
@@ -30,6 +39,18 @@ hidden files, search scope, audio autoplay and loop) for the host to persist. Op
 - `FileList`: an `ItemList` of one folder or of search results, grid or list.
 - `PreviewPanel`: the preview and its details footer. Audio previews have Autoplay (play on
   selection) and Loop toggles, also reachable as `audio_autoplay` / `audio_loop`.
+- `Workspace`: `Browser | CollectionsPanel`. Drag files from the browser onto a collection's list
+  or tab, or right-click → Add to Collection. Selecting a collection's file previews it in the
+  browser. The ☰ menu gets Show Collections.
+- `CollectionsPanel`: a tab per collection, "+" for a new one, right-click a tab to rename or
+  delete it. `CollectionView` is one tab: the files (missing ones dimmed with a broken icon),
+  Delete/Backspace to remove, and Copy to Folder… (OS folder picker; asks once what to do with
+  names that already exist: Keep Both / Overwrite / Skip).
+- `CollectionStore`: the collections on disk, through the Collections library's `Manager`, in
+  `~/Library/Application Support/Godot/asset_browser/collections/` (macOS; `OS.get_data_dir()`
+  elsewhere), outside the app's `user://` so other tools can read them.
+- `FileCopier`: flat copies on a worker thread with progress; same-name sources in one batch
+  never overwrite each other.
 - `SearchBar`: filter words (each a subsequence of the file name), `e:png,jpg` for extensions,
   a type menu, and a subfolders/this-folder toggle.
 - `ThumbnailCache`: image thumbnails decoded on worker threads.

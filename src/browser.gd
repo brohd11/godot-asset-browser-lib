@@ -14,6 +14,7 @@ const FileList = preload("res://addons/_lib/asset_browser/src/file_list.gd")
 const PreviewPanel = preload("res://addons/_lib/asset_browser/src/preview_panel.gd")
 const SearchBar = preload("res://addons/_lib/asset_browser/src/search_bar.gd")
 const Icons = preload("res://addons/_lib/asset_browser/src/icons/icons.gd")
+const Popups = preload("res://addons/_lib/asset_browser/src/util/popups.gd")
 
 const MAX_HISTORY = 50
 ## Search results past this are dropped; the item list slows down well before a million rows.
@@ -25,8 +26,13 @@ const DEFAULT_PREVIEW_WIDTH = 360
 
 enum MenuId {OPEN, REVEAL, COPY_PATH, OPEN_FOLDER, REFRESH}
 enum ViewId {LIST, PREVIEW, HIDDEN}
+## View menu ids from here on belong to add_view_menu_toggle.
+const HOST_VIEW_ID_START = 100
 
 signal current_dir_changed(dir:String)
+## Right-click on files, before the menu shows: the host may add items to [param menu] (e.g. a
+## submenu with its own id_pressed). Submenus added with add_submenu_node_item are freed on the next show.
+signal context_menu_about_to_show(paths:PackedStringArray, menu:PopupMenu)
 
 var current_dir:= ""
 var selected_paths:= PackedStringArray()
@@ -60,6 +66,7 @@ var _preview_width:= DEFAULT_PREVIEW_WIDTH
 var _context_menu:PopupMenu
 var _view_menu:PopupMenu
 var _context_paths:= PackedStringArray()
+var _host_view_toggles:Array = [] # [label, is_on:Callable, set_on:Callable]
 
 
 func _init() -> void:
@@ -307,7 +314,7 @@ func _on_preview_timeout() -> void:
 
 func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
 	_context_paths = paths
-	_context_menu.clear()
+	_context_menu.clear(true) # frees last time's host submenus
 	var first = paths[0] if not paths.is_empty() else ""
 	if not is_background:
 		_context_menu.add_icon_item(Icons.get_icon(&"ExternalLink"), "Open", MenuId.OPEN)
@@ -318,7 +325,9 @@ func _show_context_menu(paths:PackedStringArray, is_background:bool) -> void:
 		_context_menu.add_icon_item(Icons.get_icon(&"Reload"), "Refresh", MenuId.REFRESH)
 	elif file_list.is_searching() and not first.ends_with("/"):
 		_context_menu.add_icon_item(Icons.get_icon(&"Folder"), "Go to Folder", MenuId.OPEN_FOLDER)
-	_popup_at(_context_menu, get_screen_transform() * get_local_mouse_position())
+	if not is_background:
+		context_menu_about_to_show.emit(paths, _context_menu)
+	Popups.popup_menu_at_mouse(_context_menu, self)
 
 func _on_context_menu_id(id:int) -> void:
 	var paths = _context_paths
@@ -404,14 +413,32 @@ func _on_view_menu_pressed() -> void:
 	_view_menu.add_check_item("Show Hidden Files", ViewId.HIDDEN)
 	_view_menu.set_item_checked(_view_menu.item_count - 1, file_list.show_hidden)
 	_view_menu.set_item_shortcut(_view_menu.item_count - 1, _hidden_files_shortcut(), true)
+	for i in _host_view_toggles.size():
+		if i == 0:
+			_view_menu.add_separator()
+		_view_menu.add_check_item(_host_view_toggles[i][0], HOST_VIEW_ID_START + i)
+		_view_menu.set_item_checked(_view_menu.item_count - 1, _host_view_toggles[i][1].call())
 	var button_rect = view_menu_button.get_screen_transform() * Rect2(Vector2.ZERO, view_menu_button.size)
-	_popup_at(_view_menu, Vector2(button_rect.end.x - _view_menu.get_contents_minimum_size().x * get_window().content_scale_factor, button_rect.end.y))
+	Popups.popup_menu_at(_view_menu, self, Vector2(button_rect.end.x - _view_menu.get_contents_minimum_size().x * get_window().content_scale_factor, button_rect.end.y))
 
 func _on_view_menu_id(id:int) -> void:
 	match id:
 		ViewId.LIST: set_display_as_list(not file_list.display_as_list)
 		ViewId.PREVIEW: set_preview_visible(not preview_panel.visible)
 		ViewId.HIDDEN: set_show_hidden(not file_list.show_hidden)
+		_:
+			var toggle_index = id - HOST_VIEW_ID_START
+			if toggle_index >= 0 and toggle_index < _host_view_toggles.size():
+				var toggle = _host_view_toggles[toggle_index]
+				toggle[2].call(not toggle[1].call())
+
+## Adds a checkable item to the ☰ menu: [param is_on] () -> bool, [param set_on] (bool) -> void.
+func add_view_menu_toggle(label:String, is_on:Callable, set_on:Callable) -> void:
+	_host_view_toggles.append([label, is_on, set_on])
+
+## Shows [param path] in the preview panel, e.g. a file selected in another list.
+func preview_path(path:String) -> void:
+	_queue_preview(path)
 
 static func _hidden_files_shortcut() -> Shortcut:
 	var key = InputEventKey.new()
@@ -421,13 +448,6 @@ static func _hidden_files_shortcut() -> Shortcut:
 	var shortcut = Shortcut.new()
 	shortcut.events = [key]
 	return shortcut
-
-## Popups are their own windows (subwindows aren't embedded), so they take the window's UI scale.
-func _popup_at(menu:PopupMenu, screen_position:Vector2) -> void:
-	menu.content_scale_factor = get_window().content_scale_factor
-	menu.reset_size()
-	menu.position = Vector2i(screen_position)
-	menu.popup()
 
 # The preview is the fixed child after the expanding list, so its width is -offset.
 func _apply_preview_width() -> void:

@@ -24,8 +24,9 @@ var _mutex := Mutex.new()
 var _results:Array = [] # [path, mtime, Image or null], filled by worker threads
 
 
-func _init() -> void:
-	set_process(false)
+# Not in _init: entering the tree turns processing on for any script with _process.
+func _ready() -> void:
+	set_process(not _queue.is_empty() or not _in_flight.is_empty())
 
 func _exit_tree() -> void:
 	for task_id in _in_flight:

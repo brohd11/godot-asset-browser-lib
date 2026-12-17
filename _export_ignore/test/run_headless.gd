@@ -1,6 +1,9 @@
 extends SceneTree
 
-const Suite = preload("res://addons/_lib/asset_browser/_export_ignore/test/browser_test.gd")
+const SUITES = [
+	preload("res://addons/_lib/asset_browser/_export_ignore/test/browser_test.gd"),
+	preload("res://addons/_lib/asset_browser/_export_ignore/test/collections_test.gd"),
+]
 
 
 func _initialize() -> void:
@@ -8,7 +11,10 @@ func _initialize() -> void:
 
 
 func _run() -> void:
-	var report: Dictionary = await Suite.run_tests()
-	for line in report.get("output", []):
-		print(line)
-	quit(0 if report.get("completed", false) and report.get("result", 1) == 0 else 1)
+	var failed = false
+	for suite in SUITES:
+		var report: Dictionary = await suite.run_tests()
+		for line in report.get("output", []):
+			print(line)
+		failed = failed or not report.get("completed", false) or report.get("result", 1) != 0
+	quit(1 if failed else 0)

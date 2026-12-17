@@ -23,6 +23,11 @@ signal right_clicked(path:String, selected_paths:PackedStringArray)
 signal right_clicked_empty(dir:String)
 signal double_clicked(path:String)
 signal navigate_up
+## Delete or Backspace in a fixed list (set_fixed_paths), e.g. to remove from a collection.
+signal delete_requested(selected_paths:PackedStringArray)
+
+## Drag-data type for files dragged out of a list: {"type": DRAG_TYPE, "files": [...], "from": list}.
+const DRAG_TYPE = "files"
 
 var display_as_list:= false
 var draw_alternate_line_colors:= true
@@ -30,12 +35,16 @@ var show_hidden:= false
 var folder_color:= Color(0.53, 0.72, 0.97)
 
 var thumbnails:ThumbnailCache
+## func(paths:PackedStringArray) -> void. Set to accept files dropped from other lists.
+var drop_handler:Callable
 
 var _current_dir:= ""
 var _current_paths:= PackedStringArray()
 var _searching:= false
 var _search_root:= ""
 var _search_results:= PackedStringArray()
+var _fixed:= false
+var _fixed_paths:= PackedStringArray()
 var _index_by_path:= {}
 var _type_icons:= {} # item index -> small type icon drawn over grid items
 var _ui_scale:= 1.0
@@ -69,6 +78,7 @@ func is_searching() -> bool:
 	return _searching
 
 func set_current_dir(dir:String) -> void:
+	_fixed = false
 	_current_dir = dir
 	_current_paths = get_paths_at_dir(dir, show_hidden)
 	if not _searching:
@@ -97,6 +107,16 @@ func clear_search() -> void:
 	_searching = false
 	_search_results = PackedStringArray()
 	_rebuild(get_selected_paths())
+
+## Shows exactly [param paths] (any folders), with no ".." row: for collections. Missing files
+## show a broken icon. Leaves folder mode until set_current_dir is called.
+func set_fixed_paths(paths:PackedStringArray) -> void:
+	_fixed = true
+	_fixed_paths = paths
+	_rebuild(get_selected_paths())
+
+func is_fixed() -> bool:
+	return _fixed
 
 func set_display_as_list(as_list:bool) -> void:
 	if as_list == display_as_list:
@@ -171,14 +191,15 @@ func _rebuild(reselect:PackedStringArray) -> void:
 	if is_instance_valid(thumbnails):
 		thumbnails.cancel_pending()
 
-	if not _searching and not _current_dir.is_empty() and not is_root_dir(_current_dir):
+	if not _fixed and not _searching and not _current_dir.is_empty() and not is_root_dir(_current_dir):
 		var folder_icon = _folder_icon()
 		var idx = add_item(PARENT_ROW_TEXT, folder_icon, false)
 		set_item_metadata(idx, _current_dir) # activating the row whose path is the current dir goes up
 		set_item_icon_modulate(idx, folder_color)
 		set_item_tooltip_enabled(idx, false)
 
-	for path in (_search_results if _searching else _current_paths):
+	var paths = _fixed_paths if _fixed else (_search_results if _searching else _current_paths)
+	for path in paths:
 		_add_path_item(path)
 
 	set_selected_paths(reselect)
@@ -199,11 +220,18 @@ func _add_path_item(path:String) -> void:
 		if icon == null:
 			icon = Icons.get_icon(&"FileBigThumb") if not display_as_list else _type_icon(path)
 
+	var missing = _fixed and not is_dir and not FileAccess.file_exists(path)
+	if missing:
+		icon = Icons.get_icon(&"FileBroken")
+
 	var idx = add_item(text, icon)
 	set_item_metadata(idx, path)
 	set_item_tooltip(idx, path)
 	_index_by_path[path] = idx
-	if is_dir:
+	if missing:
+		set_item_custom_fg_color(idx, Color(1, 1, 1, 0.45))
+		set_item_icon_modulate(idx, Color(1, 1, 1, 0.45))
+	elif is_dir:
 		set_item_icon_modulate(idx, folder_color)
 	elif not display_as_list:
 		_type_icons[idx] = _type_icon(path)
@@ -269,9 +297,42 @@ func _make_custom_tooltip(_for_text:String) -> Object:
 
 func _gui_input(event:InputEvent) -> void:
 	if event is InputEventKey and event.pressed and not event.echo:
-		if event.keycode == KEY_BACKSPACE and not _searching:
+		if _fixed and (event.keycode == KEY_DELETE or event.keycode == KEY_BACKSPACE):
+			if not get_selected_items().is_empty():
+				delete_requested.emit(get_selected_paths())
+			accept_event()
+		elif event.keycode == KEY_BACKSPACE and not _searching:
 			navigate_up.emit()
 			accept_event()
+
+
+func _get_drag_data(at_position:Vector2) -> Variant:
+	var paths = get_drag_paths(at_position)
+	if paths.is_empty():
+		return null
+	var label = Label.new()
+	label.text = paths[0].trim_suffix("/").get_file() if paths.size() == 1 else "%d files" % paths.size()
+	set_drag_preview(label)
+	return {"type": DRAG_TYPE, "files": paths, "from": self}
+
+func _can_drop_data(_at_position:Vector2, data:Variant) -> bool:
+	return drop_handler.is_valid() and is_drop_data(data) and data.get("from") != self
+
+func _drop_data(_at_position:Vector2, data:Variant) -> void:
+	drop_handler.call(PackedStringArray(data.files))
+
+## What a drag starting at [param at_position] carries: the selection, or the item under the
+## pointer when it isn't selected.
+func get_drag_paths(at_position:Vector2) -> PackedStringArray:
+	var paths = get_selected_paths()
+	var idx = get_item_at_position(at_position, true)
+	if idx >= 0 and is_item_selectable(idx) and not get_item_path(idx) in paths:
+		paths = PackedStringArray([get_item_path(idx)])
+	return paths
+
+## True for file drags from a FileList (or anything using the same shape).
+static func is_drop_data(data:Variant) -> bool:
+	return data is Dictionary and data.get("type") == DRAG_TYPE and not Array(data.get("files", [])).is_empty()
 
 func _on_multi_selected(idx:int, selected:bool) -> void:
 	if selected and is_item_selectable(idx): # ItemList reports clicks on the ".." row too

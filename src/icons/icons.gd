@@ -8,6 +8,7 @@ const UIRuntimeIcons = preload("uid://c85bmi3arnaty") #! resolve UIRuntime.Icons
 
 const ICONS = {
 	&"ActionCopy": preload("res://addons/_lib/asset_browser/src/icons/svg/ActionCopy.svg"),
+	&"Add": preload("res://addons/_lib/asset_browser/src/icons/svg/Add.svg"),
 	&"AnimationPlayer": preload("res://addons/_lib/asset_browser/src/icons/svg/AnimationPlayer.svg"),
 	&"AudioStream": preload("res://addons/_lib/asset_browser/src/icons/svg/AudioStream.svg"),
 	&"AudioStreamPlayer": preload("res://addons/_lib/asset_browser/src/icons/svg/AudioStreamPlayer.svg"),
@@ -58,6 +59,7 @@ const ICONS = {
 	&"Progress7": preload("res://addons/_lib/asset_browser/src/icons/svg/Progress7.svg"),
 	&"Progress8": preload("res://addons/_lib/asset_browser/src/icons/svg/Progress8.svg"),
 	&"Reload": preload("res://addons/_lib/asset_browser/src/icons/svg/Reload.svg"),
+	&"Remove": preload("res://addons/_lib/asset_browser/src/icons/svg/Remove.svg"),
 	&"Script": preload("res://addons/_lib/asset_browser/src/icons/svg/Script.svg"),
 	&"Search": preload("res://addons/_lib/asset_browser/src/icons/svg/Search.svg"),
 	&"Skeleton3D": preload("res://addons/_lib/asset_browser/src/icons/svg/Skeleton3D.svg"),
